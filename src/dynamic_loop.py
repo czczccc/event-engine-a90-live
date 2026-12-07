@@ -40,13 +40,15 @@ DEFAULT_VOL_HALF_T = 0.00095
 
 DEFAULT_EQUITY_LADDER = {
     "enabled": False,
-    "up_hold_days": 5.0,
+    "up_hold_days": 3.0,
     "rungs": [
         {"name": "L0_保命", "stakes_u": [5, 5, 10], "up_u": None, "down_u": None},
         {"name": "L1_防守", "stakes_u": [5, 10, 20], "up_u": 1600.0, "down_u": 1200.0},
         {"name": "L2_稳健", "stakes_u": [10, 10, 25], "up_u": 2500.0, "down_u": 2000.0},
         {"name": "L3_主力", "stakes_u": [10, 20, 50], "up_u": 3600.0, "down_u": 2900.0},
-        {"name": "L4_大资金", "stakes_u": [20, 40, 100], "up_u": 14000.0, "down_u": 9500.0},
+        {"name": "L4_加速", "stakes_u": [15, 30, 75], "up_u": 7500.0, "down_u": 5500.0},
+        {"name": "L5_大资金", "stakes_u": [20, 40, 100], "up_u": 11000.0, "down_u": 8000.0},
+        {"name": "L6_顶格250", "stakes_u": [50, 100, 250], "up_u": 25000.0, "down_u": 17500.0},
     ],
 }
 

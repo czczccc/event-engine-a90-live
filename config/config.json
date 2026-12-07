@@ -28,13 +28,15 @@
     "revive_ev_pct": 0.5,
     "equity_ladder": {
       "enabled": false,
-      "up_hold_days": 5,
+      "up_hold_days": 3,
       "rungs": [
         {"name": "L0_保命", "stakes_u": [5, 5, 10], "up_u": null, "down_u": null},
         {"name": "L1_防守", "stakes_u": [5, 10, 20], "up_u": 1600, "down_u": 1200},
         {"name": "L2_稳健", "stakes_u": [10, 10, 25], "up_u": 2500, "down_u": 2000},
         {"name": "L3_主力", "stakes_u": [10, 20, 50], "up_u": 3600, "down_u": 2900},
-        {"name": "L4_大资金", "stakes_u": [20, 40, 100], "up_u": 14000, "down_u": 9500}
+        {"name": "L4_加速", "stakes_u": [15, 30, 75], "up_u": 7500, "down_u": 5500},
+        {"name": "L5_大资金", "stakes_u": [20, 40, 100], "up_u": 11000, "down_u": 8000},
+        {"name": "L6_顶格250", "stakes_u": [50, 100, 250], "up_u": 25000, "down_u": 17500}
       ]
     }
   },

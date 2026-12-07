@@ -314,7 +314,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <div class="card section">
     <div class="sec-title">
-      <span>安全气囊 5 档动态下注阶梯（往下秒降保命 · 往上站稳 5 天升档）</span>
+      <span id="ladder-title">安全气囊动态下注阶梯</span>
       <span id="dyn-meta" class="meta">-</span>
     </div>
     <div class="rungs" id="rungs"></div>
@@ -417,6 +417,8 @@ async function refresh() {
       `半仓线 ${vh} · 停单线 ${vs} · 自动软停 ${dl.soft_disabled.length} 个策略` +
       (ab.hold_progress_pct !== null ? ` · 升档站稳进度 ${ab.hold_progress_pct}%` : '');
 
+    document.getElementById('ladder-title').textContent =
+      `安全气囊 ${(ab.rungs || []).length} 档动态下注阶梯（往下秒降保命 · 往上站稳 ${ab.up_hold_days} 天升档）`;
     document.getElementById('rungs').innerHTML = (ab.rungs || []).map((rg, i) => `
       <div class="rung ${i === ab.level ? 'active' : ''}">
         <div class="rname">${rg.name} ${i === ab.level ? '· 当前' : ''}</div>

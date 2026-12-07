@@ -202,7 +202,7 @@ BARS_KEEP = 2200                # bars retained per coin (fbk24 range
 # Stake is the ONE sanctioned config item (config.json, stake_u in {5, 10, 25});
 # every other guardrail here is hardcoded and cannot be loosened by config.
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
-ALLOWED_STAKES = (5, 10, 15, 20, 25, 30, 40, 50, 75, 100)
+ALLOWED_STAKES = (5, 10, 15, 20, 25, 30, 40, 50, 75, 100, 250)
 PAYOUT_10M = "0.80"
 TIME_INCREMENTS = "TEN_MINUTE"
 H_MIN = 10
