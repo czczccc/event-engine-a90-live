@@ -655,6 +655,28 @@ class Dist:
         return len(self.sorted)
 
 
+def fetch_live_index_price(symbol):
+    """Fetch real-time Binance Futures Index Price (fapi/v1/premiumIndex -> indexPrice),
+    the exact reference price Binance Event Contracts use for strike & settlement."""
+    url = f"https://fapi.binance.com/fapi/v1/premiumIndex?symbol={symbol}"
+    req = urllib.request.Request(url, headers={"User-Agent": "event-engine/1.0"})
+    with urllib.request.urlopen(req, timeout=6) as r:
+        data = json.loads(r.read().decode())
+    px = float(data["indexPrice"])
+    ts_ms = int(data.get("time") or int(time.time() * 1000))
+    return px, ts_ms
+
+
+def _load_paper_sim_cfg():
+    raw = (_v6_cfg().get("paper_sim") or {}) if isinstance(_v6_cfg(), dict) else {}
+    return {
+        "enabled": bool(raw.get("enabled", False)),
+        "initial_bankroll_u": float(raw.get("initial_bankroll_u", 4000.0)),
+        "order_delay_sec": max(0.0, float(raw.get("order_delay_sec", 2.0))),
+        "adverse_slip_bps": max(0.0, float(raw.get("adverse_slip_bps", 0.0))),
+    }
+
+
 def fetch_klines(pair, limit, start_ms=None):
     q = f"pair={pair}&interval=1m&limit={limit}"
     if start_ms is not None:
@@ -1250,6 +1272,15 @@ class Engine:
         self._fast_minute_sent = {}
         self._bal_cache = {"bal": None, "ts": 0.0}
         self._bal_lock = threading.Lock()
+        self._paper_cfg = _load_paper_sim_cfg()
+        self._paper_lock = threading.RLock()
+        self._paper_fill_q = deque()
+        self._paper_wallet = None
+        if self._paper_cfg["enabled"]:
+            self._paper_load_wallet()
+            log(f"paper_sim: ENABLED (bankroll={self._paper_wallet['cash_u']:.2f}U, "
+                f"delay={self._paper_cfg['order_delay_sec']:.1f}s, "
+                f"slip={self._paper_cfg['adverse_slip_bps']:.1f}bps)")
         self._ws_wake = threading.Event()
         self._ws_spot1s_q = deque()
         # QQ Mail async alert notifier (reads config/email.json; safe no-op if unconfigured)
@@ -6297,6 +6328,8 @@ class Engine:
         if play == "v5_U30" and entry_sec is not None:
             order["u_esec"] = entry_sec
         if not live:
+            if self._paper_cfg.get("enabled"):
+                return self._paper_place_order(order, base, trig_idx)
             self.day["placed_dry"] += 1
             self.pending.append(order)
             return True
@@ -7039,6 +7072,9 @@ class Engine:
         for order in self.pending:
             if order["coin"] != cs.coin:
                 continue
+            if order.get("paper_sim"):
+                still.append(order)
+                continue
             if "d_esec" in order or "u_esec" in order:
                 still.append(order)
                 continue
@@ -7558,10 +7594,283 @@ class Engine:
         for coin, sec, cl, qv, tbq, hi_, lo_ in items:
             self._tf_fast_ingest_sec(coin, sec, cl, qv, tbq, hi_, lo_)
 
+    # ---------- realistic delayed-strike paper simulator ----------
+    def _paper_wallet_path(self):
+        return os.path.join(RUNTIME_DIR, "paper_wallet.json")
+
+    def _paper_load_wallet(self):
+        init_u = float(self._paper_cfg.get("initial_bankroll_u", 4000.0))
+        path = self._paper_wallet_path()
+        w = {
+            "initial_u": init_u,
+            "cash_u": init_u,
+            "peak_eq_u": init_u,
+            "min_eq_u": init_u,
+            "max_dd_u": 0.0,
+            "max_dd_pct": 0.0,
+            "wins": 0, "losses": 0, "ties": 0,
+            "staked_u": 0.0, "pnl_u": 0.0,
+            "insuf_skips": 0, "cap_skips": 0,
+            "drift_bps_sum": 0.0, "drift_n": 0,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict) and "cash_u" in d:
+                    w.update(d)
+            except Exception as e:  # noqa: BLE001
+                log(f"paper_sim: load wallet failed ({e}); starting fresh at {init_u}U")
+        self._paper_wallet = w
+        self._paper_save_wallet()
+
+    def _paper_save_wallet(self):
+        if self._paper_wallet is None:
+            return
+        with self._paper_lock:
+            self._paper_wallet["updated_at"] = datetime.now(timezone.utc).isoformat()
+            path = self._paper_wallet_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = f"{path}.tmp.{os.getpid()}"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self._paper_wallet, f, indent=2, ensure_ascii=False)
+                os.replace(tmp, path)
+            except Exception as e:  # noqa: BLE001
+                log(f"paper_sim: save wallet failed ({e})")
+
+    def _paper_equity_u(self):
+        if self._paper_wallet is None:
+            return None
+        with self._paper_lock:
+            in_flight = sum(
+                stake_for_order(o) for o in self.pending
+                if o.get("paper_sim")
+            )
+            return float(self._paper_wallet["cash_u"]) + float(in_flight)
+
+    def _paper_place_order(self, order, base, trig_idx):
+        """Realistic Event Contract paper execution:
+        enforces MAX_OPEN=5 unexpired slots + virtual 4000U wallet balance,
+        then sleeps `order_delay_sec` (default 2.0s) in a background thread
+        to lock strike against the REAL live Binance Futures Index Price."""
+        now = time.time()
+        with self._paper_lock:
+            unexpired = sum(
+                1 for p in self.pending
+                if p.get("paper_sim") and (
+                    p.get("paper_pending_fill")
+                    or (p.get("paper_expiry_ts") or 0.0) > now
+                )
+            )
+            if unexpired >= MAX_OPEN:
+                self.counters["product_cap"] += 1
+                self.counters["skips"] += 1
+                self._paper_wallet["cap_skips"] = self._paper_wallet.get("cap_skips", 0) + 1
+                self.journal(dict(base, type="SKIP", reason="paper_product_cap_5"))
+                log(f"{order['coin']} {order['play']}: PAPER SKIP (5 unexpired open) bar={trig_idx}")
+                return False
+            st_u = float(stake_for_order(order))
+            if self._paper_wallet["cash_u"] < st_u:
+                self.counters["skips"] += 1
+                self._paper_wallet["insuf_skips"] = self._paper_wallet.get("insuf_skips", 0) + 1
+                self._paper_save_wallet()
+                self.journal(dict(base, type="SKIP", reason="paper_insufficient_balance",
+                                  cash_u=round(self._paper_wallet["cash_u"], 2), stake_u=st_u))
+                log(f"{order['coin']} {order['play']}: PAPER SKIP (cash {self._paper_wallet['cash_u']:.2f}U < {st_u}U)")
+                return False
+            self._paper_wallet["cash_u"] = round(self._paper_wallet["cash_u"] - st_u, 2)
+            order["mode"] = "paper"
+            order["paper_sim"] = True
+            order["paper_pending_fill"] = True
+            order["paper_submit_ts"] = now
+            order["paper_signal_px"] = float(order["strike"])
+            order["paper_expiry_ts"] = now + float(self._paper_cfg["order_delay_sec"]) + int(order["H"]) * 60.0
+            self.day["placed_dry"] += 1
+            self.pending.append(order)
+            self._paper_save_wallet()
+
+        delay_s = float(self._paper_cfg.get("order_delay_sec", 2.0))
+        slip_bps = float(self._paper_cfg.get("adverse_slip_bps", 0.0))
+
+        def _bg_delayed_fill():
+            if delay_s > 0:
+                time.sleep(delay_s)
+            fill_ts = time.time()
+            px = None
+            src = "paper_delayed_index"
+            try:
+                px, _ = fetch_live_index_price(order["coin"])
+                src = f"paper_delayed_{delay_s:.1f}s_fapi_index"
+            except Exception:  # noqa: BLE001
+                cs = self.coins.get(order["coin"])
+                p = getattr(cs, "partial", None) if cs is not None else None
+                if p is not None and len(p) == 5 and p[4]:
+                    px = float(p[4])
+                    src = f"paper_delayed_{delay_s:.1f}s_ws_index"
+            if px is None or px <= 0:
+                px = float(order["paper_signal_px"])
+                src = "paper_fallback_signal"
+            if slip_bps > 0:
+                px = px * (1.0 + int(order["dir"]) * slip_bps * 1e-4)
+            sig_px = float(order["paper_signal_px"])
+            # Signed adverse drift in bps (>0 means price moved AGAINST us during delay)
+            drift_bps = (int(order["dir"]) * (px / sig_px - 1.0) * 10000.0) if sig_px > 0 else 0.0
+            with self._paper_lock:
+                order["strike"] = px
+                order["strike_src"] = src
+                order["paper_fill_ts"] = fill_ts
+                order["paper_expiry_ts"] = fill_ts + int(order["H"]) * 60.0
+                order["paper_drift_bps"] = round(drift_bps, 3)
+                order["paper_pending_fill"] = False
+                self._paper_wallet["drift_bps_sum"] = round(
+                    self._paper_wallet.get("drift_bps_sum", 0.0) + drift_bps, 3)
+                self._paper_wallet["drift_n"] = self._paper_wallet.get("drift_n", 0) + 1
+                self._paper_fill_q.append({
+                    "key": order["key"], "play": order["play"], "coin": order["coin"],
+                    "H": order["H"], "dir": "up" if order["dir"] > 0 else "dn",
+                    "stake_u": stake_for_order(order),
+                    "signal_px": sig_px, "strike": px, "strike_src": src,
+                    "delay_ms": round((fill_ts - order["paper_submit_ts"]) * 1000.0, 1),
+                    "adverse_drift_bps": round(drift_bps, 3),
+                    "expiry_utc": datetime.fromtimestamp(order["paper_expiry_ts"], timezone.utc).isoformat(),
+                })
+            self._ws_wake.set()
+
+        threading.Thread(target=_bg_delayed_fill, daemon=True, name="paper-fill").start()
+        if getattr(self, "dyn", None) is not None:
+            self.dyn.on_live_order_placed(
+                latency_ms=round(delay_s * 1000.0, 1),
+                half_stake=bool(base.get("half_stake", False)),
+            )
+        return True
+
+    def _paper_sim_tick(self):
+        """Main-thread drain of delayed paper fills + exact-second expiry settlement."""
+        if not self._paper_cfg.get("enabled") or self._paper_wallet is None:
+            return
+        # 1. Drain completed fill records -> journal & log on main thread
+        fills = []
+        with self._paper_lock:
+            while self._paper_fill_q:
+                fills.append(self._paper_fill_q.popleft())
+        for f in fills:
+            self.journal(dict(f, type="PAPER_FILL"))
+            log(f"{f['coin']} {f['play']}: PAPER_FILL stake={f['stake_u']:.0f}U "
+                f"strike={f['strike']:.4f} (sig={f['signal_px']:.4f}, "
+                f"delay={f['delay_ms']:.0f}ms, adv_drift={f['adverse_drift_bps']:+.2f}bps)")
+        if fills:
+            self._paper_save_wallet()
+
+        # 2. Settle any paper orders whose exact expiry timestamp has arrived
+        now = time.time()
+        due = []
+        with self._paper_lock:
+            for o in self.pending:
+                if not o.get("paper_sim") or o.get("paper_pending_fill"):
+                    continue
+                exp_ts = o.get("paper_expiry_ts")
+                if exp_ts is None:
+                    exp_ts = float((o["trig_idx"] + o["H"]) * 60)
+                    o["paper_expiry_ts"] = exp_ts
+                if now >= float(exp_ts):
+                    due.append(o)
+        if not due:
+            return
+
+        # Fetch live index price once per coin for all due orders
+        px_by_coin = {}
+        for c in {o["coin"] for o in due}:
+            try:
+                px_by_coin[c], _ = fetch_live_index_price(c)
+            except Exception:  # noqa: BLE001
+                cs = self.coins.get(c)
+                p = getattr(cs, "partial", None) if cs is not None else None
+                if p is not None and len(p) == 5 and p[4]:
+                    px_by_coin[c] = float(p[4])
+                elif cs is not None and cs.last_closed_idx is not None:
+                    b = cs.bars.get(cs.last_closed_idx)
+                    if b:
+                        px_by_coin[c] = float(b[3])
+
+        settled_keys = set()
+        for o in due:
+            settle_c = px_by_coin.get(o["coin"])
+            if settle_c is None or settle_c <= 0:
+                continue
+            strike = float(o["strike"])
+            signed = int(o["dir"]) * (settle_c - strike)
+            ostake = stake_for_order(o)
+            win_pnl = round(float(o.get("payout", 0.8)) * ostake, 2)
+            if signed > 0:
+                result, pnl = "win", win_pnl
+            elif signed == 0:
+                result, pnl = "tie", 0.0
+            else:
+                result, pnl = "lose", -ostake
+            with self._paper_lock:
+                self._paper_wallet["cash_u"] = round(self._paper_wallet["cash_u"] + ostake + pnl, 2)
+                self._paper_wallet["staked_u"] = round(self._paper_wallet["staked_u"] + ostake, 2)
+                self._paper_wallet["pnl_u"] = round(self._paper_wallet["pnl_u"] + pnl, 2)
+                if result == "win":
+                    self._paper_wallet["wins"] += 1
+                elif result == "lose":
+                    self._paper_wallet["losses"] += 1
+                else:
+                    self._paper_wallet["ties"] += 1
+                settled_keys.add(o["key"])
+            self.pending = [p for p in self.pending if p.get("key") != o["key"]]
+            eq = self._paper_equity_u()
+            with self._paper_lock:
+                if eq > self._paper_wallet["peak_eq_u"]:
+                    self._paper_wallet["peak_eq_u"] = round(eq, 2)
+                if eq < self._paper_wallet["min_eq_u"]:
+                    self._paper_wallet["min_eq_u"] = round(eq, 2)
+                dd = self._paper_wallet["peak_eq_u"] - eq
+                if dd > self._paper_wallet["max_dd_u"]:
+                    self._paper_wallet["max_dd_u"] = round(dd, 2)
+                if self._paper_wallet["peak_eq_u"] > 0:
+                    ddp = round(dd / self._paper_wallet["peak_eq_u"] * 100.0, 2)
+                    if ddp > self._paper_wallet["max_dd_pct"]:
+                        self._paper_wallet["max_dd_pct"] = ddp
+            self._paper_save_wallet()
+            self.settled_keys.add(o["key"])
+            self.counters["settles"] += 1
+            self.day["realized_dry"] += pnl
+            rec = {
+                "type": "SETTLE", "signal_id": o["key"], "play": o["play"],
+                "coin": o["coin"], "mode": "paper", "H": o["H"],
+                "payout_ratio": (PLAY_INFO[o["play"]][2]
+                                 if o["play"] in PLAY_INFO
+                                 else f"{float(o.get('payout', 0.8)):.2f}"),
+                "dir": "up" if o["dir"] > 0 else "dn",
+                "stake_u": ostake, "strike": strike, "strike_src": o.get("strike_src"),
+                "settle": settle_c, "result": result, "pnl_u": pnl,
+                "paper_eq_u": round(eq, 2),
+                "adverse_drift_bps": o.get("paper_drift_bps", 0.0),
+            }
+            self.journal(rec)
+            self._v5_tally("settle", o, pnl)
+            log(f"{o['coin']} {o['play']}: SETTLE[paper] {result} pnl={pnl:+.1f}U "
+                f"strike={strike:.4f} settle={settle_c:.4f} eq={eq:.2f}U "
+                f"(cum={self._paper_wallet['pnl_u']:+.1f}U)")
+            if getattr(self, "dyn", None) is not None:
+                self.dyn.on_live_settle(
+                    result, pnl, equity_u=eq,
+                    journal_fn=self.journal, log_fn=log)
+                self.dyn.update_equity_ladder(
+                    eq, journal_fn=self.journal, log_fn=log)
+        if settled_keys:
+            self.save_state()
+
     def _live_equity_u(self):
-        """Total live account equity = fresh cached futures USDT balance +
-        stakes currently locked in unexpired live orders (prevents false
-        step-downs while up to 5 live orders are in flight)."""
+        """Total account equity = free cash + stakes locked in unexpired orders.
+        In paper_sim mode (unarmed), returns virtual paper wallet equity so the
+        Airbag equity ladder runs identically to live."""
+        if self._paper_cfg.get("enabled") and not self.armed():
+            return self._paper_equity_u()
         with self._bal_lock:
             bal = self._bal_cache.get("bal")
             ts = self._bal_cache.get("ts", 0.0)
@@ -7732,6 +8041,11 @@ class Engine:
                 except Exception as e:  # noqa: BLE001
                     log(f"ws partial pass failed: "
                         f"{type(e).__name__}: {e}")
+                try:
+                    self._paper_sim_tick()
+                except Exception as e:  # noqa: BLE001
+                    log(f"paper_sim tick failed: "
+                        f"{type(e).__name__}: {e}")
             wait_t = min(0.2, max(0.01, end - time.time()))
             if settle_until is not None:
                 wait_t = min(wait_t, max(0.01, settle_until - time.time()))
@@ -7810,6 +8124,7 @@ class Engine:
         while not getattr(self, "_shutdown_requested", False):
             try:
                 self.poll_once()
+                self._paper_sim_tick()
                 # poll_once attempts the flush before its TF update,
                 # so TF-gated minutes only flush on a later pass;
                 # re-attempt now that the TF layer has advanced -

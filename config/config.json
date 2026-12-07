@@ -37,5 +37,11 @@
         {"name": "L4_大资金", "stakes_u": [20, 40, 100], "up_u": 14000, "down_u": 9500}
       ]
     }
+  },
+  "paper_sim": {
+    "enabled": false,
+    "initial_bankroll_u": 4000.0,
+    "order_delay_sec": 2.0,
+    "adverse_slip_bps": 0.0
   }
 }
