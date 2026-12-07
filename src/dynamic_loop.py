@@ -38,6 +38,18 @@ from datetime import datetime, timezone
 DEFAULT_VOL_STOP_T = 0.0012704515462414628
 DEFAULT_VOL_HALF_T = 0.00095
 
+DEFAULT_EQUITY_LADDER = {
+    "enabled": False,
+    "up_hold_days": 5.0,
+    "rungs": [
+        {"name": "L0_保命", "stakes_u": [5, 5, 10], "up_u": None, "down_u": None},
+        {"name": "L1_防守", "stakes_u": [5, 10, 20], "up_u": 1600.0, "down_u": 1200.0},
+        {"name": "L2_稳健", "stakes_u": [10, 10, 25], "up_u": 2500.0, "down_u": 2000.0},
+        {"name": "L3_主力", "stakes_u": [10, 20, 50], "up_u": 3600.0, "down_u": 2900.0},
+        {"name": "L4_大资金", "stakes_u": [20, 40, 100], "up_u": 14000.0, "down_u": 9500.0},
+    ],
+}
+
 DEFAULT_CFG = {
     "enabled": True,
     "auto_apply": True,
@@ -50,7 +62,43 @@ DEFAULT_CFG = {
     "min_cell_n": 15,
     "soft_disable_ev_pct": -3.0,
     "revive_ev_pct": 0.5,
+    "equity_ladder": DEFAULT_EQUITY_LADDER,
 }
+
+
+def _parse_equity_ladder(raw_blk):
+    """Validate and normalize equity_ladder config; fail-closed to disabled on bad schema."""
+    default_rungs = [dict(r, stakes_u=list(r["stakes_u"])) for r in DEFAULT_EQUITY_LADDER["rungs"]]
+    default_hold = float(DEFAULT_EQUITY_LADDER.get("up_hold_days", 5.0))
+    if not isinstance(raw_blk, dict):
+        return {"enabled": False, "up_hold_days": default_hold, "rungs": default_rungs}
+    enabled = bool(raw_blk.get("enabled", False))
+    try:
+        up_hold_days = max(0.0, float(raw_blk.get("up_hold_days", default_hold)))
+    except (TypeError, ValueError):
+        return {"enabled": False, "up_hold_days": default_hold, "rungs": default_rungs}
+    raw_rungs = raw_blk.get("rungs")
+    if not isinstance(raw_rungs, list) or not raw_rungs:
+        return {"enabled": enabled, "up_hold_days": up_hold_days, "rungs": default_rungs}
+    rungs = []
+    for idx, item in enumerate(raw_rungs):
+        if not isinstance(item, dict):
+            return {"enabled": False, "up_hold_days": default_hold, "rungs": default_rungs}
+        st = item.get("stakes_u")
+        if (not isinstance(st, list) or len(st) != 3
+                or not all(isinstance(x, (int, float)) and 5 <= int(x) <= 250 for x in st)):
+            return {"enabled": False, "up_hold_days": default_hold, "rungs": default_rungs}
+        up_v = None if item.get("up_u") is None else float(item["up_u"])
+        dn_v = None if item.get("down_u") is None else float(item["down_u"])
+        if idx > 0 and (up_v is None or dn_v is None or up_v <= dn_v):
+            return {"enabled": False, "up_hold_days": default_hold, "rungs": default_rungs}
+        rungs.append({
+            "name": str(item.get("name") or f"L{idx}"),
+            "stakes_u": [int(st[0]), int(st[1]), int(st[2])],
+            "up_u": up_v,
+            "down_u": dn_v,
+        })
+    return {"enabled": enabled, "up_hold_days": up_hold_days, "rungs": rungs}
 
 
 def _utc_day(ts_sec=None):
@@ -105,6 +153,10 @@ class DynamicLoopManager:
             "last_rebal_ts": 0.0,
             "last_report_day": None,
             "daily_halted_day": None,
+            "equity_ladder_level": None,
+            "equity_ladder_last_eq": None,
+            "equity_ladder_updated_ts": 0.0,
+            "equity_ladder_up_since_ts": None,
         }
         self._soft_disabled_set = set()
         # In-memory rolling stores (loaded from runtime/*.jsonl on boot)
@@ -144,6 +196,9 @@ class DynamicLoopManager:
             cfg = dict(DEFAULT_CFG)
             if isinstance(blk, dict):
                 for k, dv in DEFAULT_CFG.items():
+                    if k == "equity_ladder":
+                        cfg["equity_ladder"] = _parse_equity_ladder(blk.get("equity_ladder"))
+                        continue
                     if k in blk and blk[k] is not None:
                         if isinstance(dv, bool):
                             cfg[k] = bool(blk[k])
@@ -151,6 +206,8 @@ class DynamicLoopManager:
                             cfg[k] = int(blk[k])
                         elif isinstance(dv, float):
                             cfg[k] = float(blk[k])
+            else:
+                cfg["equity_ladder"] = _parse_equity_ladder(None)
             self._cfg_cache["key"] = key
             self._cfg_cache["cfg"] = cfg
         except Exception:
@@ -261,6 +318,167 @@ class DynamicLoopManager:
             return False
         day = _utc_day(now_sec)
         return self._state.get("daily_halted_day") == day
+
+    # ---------- Equity-based stake ladder with hysteresis ----------
+    def equity_ladder_enabled(self):
+        cfg = self.load_cfg()
+        if not cfg.get("enabled", True):
+            return False
+        el = cfg.get("equity_ladder") or {}
+        return bool(el.get("enabled", False)) and bool(el.get("rungs"))
+
+    @staticmethod
+    def _cold_ladder_level(rungs, equity_u):
+        lvl = 0
+        for idx in range(1, len(rungs)):
+            up_u = rungs[idx].get("up_u")
+            if up_u is not None and equity_u >= up_u:
+                lvl = idx
+            else:
+                break
+        return lvl
+
+    def update_equity_ladder(self, equity_u, now_sec=None, journal_fn=None, log_fn=None):
+        """Update equity ladder rung using Fast-Down / Slow-Up hysteresis:
+        - Step DOWN immediately when equity drops below current rung's down_u (airbag survival).
+        - Step UP only after equity holds >= next rung's up_u for `up_hold_days` consecutive days
+          (prevents whipsaw on brief peak spikes).
+        `equity_u` must be total account equity (free cash + in-flight live stakes)."""
+        if not self.equity_ladder_enabled() or equity_u is None:
+            return None
+        try:
+            eq = float(equity_u)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(eq) or eq < 0:
+            return None
+        cfg = self.load_cfg()
+        el_cfg = cfg.get("equity_ladder") or {}
+        rungs = el_cfg.get("rungs") or []
+        hold_sec = max(0.0, float(el_cfg.get("up_hold_days", 5.0))) * 86400.0
+        if not rungs:
+            return None
+        ts = float(now_sec if now_sec is not None else time.time())
+        with self._lock:
+            prev_lvl = self._state.get("equity_ladder_level")
+            if prev_lvl is None or not isinstance(prev_lvl, int) or prev_lvl < 0 or prev_lvl >= len(rungs):
+                new_lvl = self._cold_ladder_level(rungs, eq)
+                self._state["equity_ladder_level"] = new_lvl
+                self._state["equity_ladder_last_eq"] = round(eq, 2)
+                self._state["equity_ladder_updated_ts"] = round(ts, 1)
+                self._state["equity_ladder_up_since_ts"] = None
+                self.save_state()
+                rung = rungs[new_lvl]
+                if log_fn:
+                    log_fn(
+                        f"dynamic_loop: equity_ladder init -> {rung['name']} "
+                        f"stakes={rung['stakes_u']} (equity={eq:.2f}U, hold={hold_sec/86400:.1f}d)"
+                    )
+                return rung
+
+            new_lvl = prev_lvl
+            up_since = self._state.get("equity_ladder_up_since_ts")
+            state_dirty = False
+
+            # 1. Fast DOWN (immediate airbag survival)
+            if new_lvl > 0 and rungs[new_lvl].get("down_u") is not None and eq < rungs[new_lvl]["down_u"]:
+                while new_lvl > 0 and rungs[new_lvl].get("down_u") is not None and eq < rungs[new_lvl]["down_u"]:
+                    new_lvl -= 1
+                if up_since is not None:
+                    self._state["equity_ladder_up_since_ts"] = None
+                    state_dirty = True
+            # 2. Slow UP (must stay >= next rung up_u continuously for hold_sec)
+            elif new_lvl + 1 < len(rungs):
+                nxt_up = rungs[new_lvl + 1].get("up_u")
+                if nxt_up is not None and eq >= nxt_up:
+                    if hold_sec <= 0.0:
+                        while new_lvl + 1 < len(rungs):
+                            u = rungs[new_lvl + 1].get("up_u")
+                            if u is not None and eq >= u:
+                                new_lvl += 1
+                            else:
+                                break
+                    elif up_since is None:
+                        self._state["equity_ladder_up_since_ts"] = round(ts, 1)
+                        state_dirty = True
+                        if log_fn:
+                            log_fn(
+                                f"dynamic_loop: equity_ladder up-hold started for "
+                                f"{rungs[new_lvl + 1]['name']} (eq={eq:.2f}U >= {nxt_up:.0f}U, "
+                                f"need {hold_sec/86400:.1f}d)"
+                            )
+                    elif (ts - float(up_since)) >= hold_sec:
+                        new_lvl += 1
+                        self._state["equity_ladder_up_since_ts"] = None
+                        state_dirty = True
+                else:
+                    if up_since is not None:
+                        self._state["equity_ladder_up_since_ts"] = None
+                        state_dirty = True
+            else:
+                if up_since is not None:
+                    self._state["equity_ladder_up_since_ts"] = None
+                    state_dirty = True
+
+            self._state["equity_ladder_last_eq"] = round(eq, 2)
+            if new_lvl != prev_lvl:
+                old_r = rungs[prev_lvl]
+                new_r = rungs[new_lvl]
+                direction = "UP" if new_lvl > prev_lvl else "DOWN"
+                self._state["equity_ladder_level"] = new_lvl
+                self._state["equity_ladder_updated_ts"] = round(ts, 1)
+                self.save_state()
+                if journal_fn:
+                    journal_fn({
+                        "type": "EQUITY_LADDER_SHIFT",
+                        "direction": direction,
+                        "from_level": prev_lvl,
+                        "to_level": new_lvl,
+                        "from_name": old_r["name"],
+                        "to_name": new_r["name"],
+                        "from_stakes_u": old_r["stakes_u"],
+                        "to_stakes_u": new_r["stakes_u"],
+                        "equity_u": round(eq, 2),
+                    })
+                if log_fn:
+                    log_fn(
+                        f"dynamic_loop: EQUITY_LADDER {direction} "
+                        f"{old_r['name']}{old_r['stakes_u']} -> {new_r['name']}{new_r['stakes_u']} "
+                        f"(equity={eq:.2f}U)"
+                    )
+                if self.notifier is not None:
+                    arrow = "自动升档" if direction == "UP" else "自动降档保命"
+                    self.notifier.notify_async(
+                        subject=f"资金档位{arrow}：{old_r['name']} → {new_r['name']}（净值 {eq:.1f}U）",
+                        body_text=(
+                            f"账户总净值触发动态安全气囊阶梯阈值，下注档位已自动切换：\n\n"
+                            f"- 当前账户总净值（含在途单）：{eq:.2f} U\n"
+                            f"- 档位变化：{old_r['name']} {old_r['stakes_u']} → {new_r['name']} {new_r['stakes_u']}\n"
+                            f"- 说明：{'净值已连续站稳升档线，复利提速。' if direction == 'UP' else '净值触发保护线，立即缩手防爆仓。'}"
+                        ),
+                        cooldown_key=f"equity_ladder_{prev_lvl}_{new_lvl}",
+                        cooldown_sec=300,
+                        log_fn=log_fn,
+                    )
+            elif state_dirty:
+                self.save_state()
+            return rungs[new_lvl]
+
+    def resolve_equity_stakes(self, fallback_stakes):
+        """Return (stakes_dict, rung_name, rung_idx) when equity_ladder is enabled,
+        otherwise (fallback_stakes, None, None)."""
+        if not self.equity_ladder_enabled():
+            return fallback_stakes, None, None
+        cfg = self.load_cfg()
+        rungs = (cfg.get("equity_ladder") or {}).get("rungs") or []
+        with self._lock:
+            lvl = self._state.get("equity_ladder_level")
+            if lvl is None or not isinstance(lvl, int) or lvl < 0 or lvl >= len(rungs):
+                ref_eq = float(cfg.get("bankroll_ref_u", 4000.0))
+                lvl = self._cold_ladder_level(rungs, ref_eq)
+            rung = rungs[lvl]
+            st = rung["stakes_u"]
+            return {0: int(st[0]), 1: int(st[1]), 2: int(st[2])}, rung["name"], lvl
 
     # ---------- Medium Layer recording ----------
     def record_vol60(self, coin, bar_idx, ts_sec, vol60):
@@ -577,6 +795,15 @@ class DynamicLoopManager:
                 f"- **极端日止损熔断**：{'已触发' if self._state.get('daily_halted_day') == day_str else '未触发'}",
                 f"- **当前波动率阈值**：半仓 `{self.effective_vol_half_T():.6f}` / 停单 `{self.effective_vol_stop_T():.6f}`",
                 f"- **当前自动软禁用策略 ({len(self._soft_disabled_set)} 个)**：`{', '.join(sorted(self._soft_disabled_set)) or '无'}`",
+            ]
+            if self.equity_ladder_enabled():
+                _es, _ename, _elvl = self.resolve_equity_stakes({})
+                _leq = self._state.get("equity_ladder_last_eq")
+                lines.append(
+                    f"- **当前净值动态档位**：`{_ename}` `{[_es.get(0), _es.get(1), _es.get(2)]} U`"
+                    + (f"（最近净值 `{_leq:.1f} U`）" if _leq is not None else "")
+                )
+            lines += [
                 "",
                 "## 二、近 14 天影子账本预警（最弱 / 最强 Top 5）",
             ]

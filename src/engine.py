@@ -202,7 +202,7 @@ BARS_KEEP = 2200                # bars retained per coin (fbk24 range
 # Stake is the ONE sanctioned config item (config.json, stake_u in {5, 10, 25});
 # every other guardrail here is hardcoded and cannot be loosened by config.
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
-ALLOWED_STAKES = (5, 10, 20, 25, 50)
+ALLOWED_STAKES = (5, 10, 15, 20, 25, 30, 40, 50, 75, 100)
 PAYOUT_10M = "0.80"
 TIME_INCREMENTS = "TEN_MINUTE"
 H_MIN = 10
@@ -6153,14 +6153,24 @@ class Engine:
         self.roll_day(trig_idx)
         _stake, _tier, _tmode = resolve_stake(play, coin)
         _half_stake = False
+        _eq_rung = None
         _dyn = getattr(self, "dyn", None)
         if _dyn is not None and _dyn.is_enabled():
+            _eq_now = self._live_equity_u()
+            if _eq_now is not None:
+                _dyn.update_equity_ladder(
+                    _eq_now, journal_fn=self.journal, log_fn=log)
             _cid = CELL_BY_PLAY.get(play, {}).get("cell_id", play)
             _dt = _dyn.resolve_dynamic_tier(_cid, _tier)
-            if _dt != _tier and _dt in TIER_STAKES:
-                _tier = _dt
-                _stake = TIER_STAKES[_dt]
-                _tmode = "dynamic_loop"
+            if _dt is not None:
+                if _dt != _tier:
+                    _tier = _dt
+                    _tmode = "dynamic_loop"
+            _eq_stakes, _eq_rung, _ = _dyn.resolve_equity_stakes(TIER_STAKES)
+            if _tier in _eq_stakes:
+                _stake = _eq_stakes[_tier]
+                if _eq_rung is not None:
+                    _tmode = f"equity_ladder:{_eq_rung}"
             _v60_now = self._vol60(coin, trig_idx - 1)
             if _dyn.should_half_stake(_v60_now):
                 _stake = max(5, int(_stake) // 2)
@@ -6173,6 +6183,8 @@ class Engine:
                 "entry": entry, "stake_u": _stake, "tier": _tier,
                 "tiering_mode": _tmode, "half_stake": _half_stake,
                 "payout_ratio": pr_str, "time_increments": inc, "H": H}
+        if _eq_rung is not None:
+            base["equity_rung"] = _eq_rung
         if samebar is not None:
             base["samebar"] = samebar
         if entry_sec is not None:
@@ -7094,8 +7106,13 @@ class Engine:
             if order["mode"] == "live":
                 self.check_daily_loss_halt()
                 if getattr(self, "dyn", None) is not None:
+                    _eq_now = self._live_equity_u()
                     self.dyn.on_live_settle(
-                        result, pnl, journal_fn=self.journal, log_fn=log)
+                        result, pnl, equity_u=_eq_now,
+                        journal_fn=self.journal, log_fn=log)
+                    if _eq_now is not None:
+                        self.dyn.update_equity_ladder(
+                            _eq_now, journal_fn=self.journal, log_fn=log)
         others = [p for p in self.pending if p["coin"] != cs.coin]
         self.pending = others + still
 
@@ -7540,6 +7557,21 @@ class Engine:
                 items.append(self._ws_spot1s_q.popleft())
         for coin, sec, cl, qv, tbq, hi_, lo_ in items:
             self._tf_fast_ingest_sec(coin, sec, cl, qv, tbq, hi_, lo_)
+
+    def _live_equity_u(self):
+        """Total live account equity = fresh cached futures USDT balance +
+        stakes currently locked in unexpired live orders (prevents false
+        step-downs while up to 5 live orders are in flight)."""
+        with self._bal_lock:
+            bal = self._bal_cache.get("bal")
+            ts = self._bal_cache.get("ts", 0.0)
+        if bal is None or (time.time() - ts) > 30.0:
+            return None
+        in_flight = sum(
+            stake_for_order(o) for o in self.pending
+            if o.get("mode") == "live"
+        )
+        return float(bal) + float(in_flight)
 
     def _bal_cache_loop(self):
         """Background wallet balance refresher so live on_signal does not

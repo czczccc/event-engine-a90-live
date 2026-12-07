@@ -909,6 +909,9 @@ def replay_closed_loop(
     # Slow layer (reads Medium-layer strictly causal settled shadow+live ledger)
     lookback_days=60, rebal_days=14, min_cell_n=15,
     soft_disable_ev=-3.0, revive_ev=0.5,
+    # Equity ladder (Airbag edition: Fast-Down / Slow-Up hysteresis)
+    equity_ladder_rungs=None,
+    equity_ladder_hold_days=5.0,
 ):
     """Strictly causal 3-layer closed-loop replay (Fast + Medium Shadow Ledger + Slow Rebalance)."""
     t0 = time.time()
@@ -971,6 +974,55 @@ def replay_closed_loop(
     seq = 0
     slip_mult = slip_bps * 1e-4
 
+    # Equity ladder state (Airbag Fast-Down / Slow-Up, identical to src/dynamic_loop.py)
+    eq_lvl = None
+    up_since_s = None
+    ladder_shifts = 0
+    _hold_sec = max(0.0, float(equity_ladder_hold_days or 0.0)) * 86400.0
+    if equity_ladder_rungs:
+        eq_lvl = 0
+        for _idx in range(1, len(equity_ladder_rungs)):
+            _up = equity_ladder_rungs[_idx].get("up_u")
+            if _up is not None and float(bankroll_u) >= float(_up):
+                eq_lvl = _idx
+            else:
+                break
+
+    def _update_eq_ladder(eq_now, now_s):
+        nonlocal eq_lvl, up_since_s, ladder_shifts
+        if not equity_ladder_rungs or eq_lvl is None:
+            return
+        prev = eq_lvl
+        # Fast DOWN (immediate airbag protection)
+        if eq_lvl > 0 and equity_ladder_rungs[eq_lvl].get("down_u") is not None \
+                and eq_now < float(equity_ladder_rungs[eq_lvl]["down_u"]):
+            while eq_lvl > 0 and equity_ladder_rungs[eq_lvl].get("down_u") is not None \
+                    and eq_now < float(equity_ladder_rungs[eq_lvl]["down_u"]):
+                eq_lvl -= 1
+            up_since_s = None
+        # Slow UP (must hold >= next rung up_u for _hold_sec)
+        elif eq_lvl + 1 < len(equity_ladder_rungs):
+            _nxt_up = equity_ladder_rungs[eq_lvl + 1].get("up_u")
+            if _nxt_up is not None and eq_now >= float(_nxt_up):
+                if _hold_sec <= 0.0:
+                    while eq_lvl + 1 < len(equity_ladder_rungs):
+                        _u = equity_ladder_rungs[eq_lvl + 1].get("up_u")
+                        if _u is not None and eq_now >= float(_u):
+                            eq_lvl += 1
+                        else:
+                            break
+                elif up_since_s is None:
+                    up_since_s = now_s
+                elif (now_s - up_since_s) >= _hold_sec:
+                    eq_lvl += 1
+                    up_since_s = None
+            else:
+                up_since_s = None
+        else:
+            up_since_s = None
+        if eq_lvl != prev:
+            ladder_shifts += 1
+
     def settle_all(now_s):
         nonlocal cash, peak_eq, min_eq, max_dd, max_dd_pct, peak_d, dd_s, dd_e
         nonlocal wins, losses, ties, staked_tot, pnl_tot
@@ -1000,6 +1052,7 @@ def replay_closed_loop(
             if peak_eq > 0 and dd / peak_eq > max_dd_pct: max_dd_pct = dd / peak_eq
             if daily_stop_pct is not None and daily[dy][1] <= -daily_stop_pct * max(bankroll_u, eq):
                 daily_halted.add(dy)
+            _update_eq_ladder(eq, es)
 
     def run_slow(now_s):
         nonlocal vol_stop_T, vol_half_T, rebal_cnt
@@ -1106,7 +1159,11 @@ def replay_closed_loop(
             pin, pout = pin_col[i], pout_col[i]
             if not (pin == pin and pout == pout and pin > 0 and pout > 0):
                 continue
-            st_u = float(stakes[int(cur_tiers.get(cid_col[i], 1))])
+            if equity_ladder_rungs and eq_lvl is not None:
+                active_stakes = equity_ladder_rungs[eq_lvl]["stakes_u"]
+            else:
+                active_stakes = stakes
+            st_u = float(active_stakes[int(cur_tiers.get(cid_col[i], 1))])
             if vol60_col[i] > vol_half_T:
                 st_u = float(max(5, int(st_u) // 2))
                 half_cnt += 1
@@ -1156,6 +1213,8 @@ def replay_closed_loop(
         "dd_window": f"{dd_s} ~ {dd_e}", "insuf_skips": insuf,
         "half_stake_orders": half_cnt, "halted_days": len(daily_halted),
         "rebalances": rebal_cnt, "end_soft_disabled": sorted(soft_disabled),
+        "ladder_shifts": ladder_shifts,
+        "end_ladder_rung": equity_ladder_rungs[eq_lvl]["name"] if (equity_ladder_rungs and eq_lvl is not None) else None,
         "profit_days": sum(1 for v in daily.values() if v[1] > 0),
         "loss_days": sum(1 for v in daily.values() if v[1] < 0),
         "by_path": fmt_bk(by_path), "by_coin": fmt_bk(by_coin),
@@ -1197,6 +1256,13 @@ def cmd_run(args):
     if use_closed_loop:
         if s_min is None or e_min is None:
             raise ValueError("3-layer closed-loop replay (default) requires --from and --to")
+        ladder_rungs = None
+        ladder_hold = 5.0
+        if args.equity_ladder:
+            sys.path.insert(0, str(LIVE_ROOT / "src"))
+            from dynamic_loop import DEFAULT_EQUITY_LADDER  # noqa: E402
+            ladder_rungs = DEFAULT_EQUITY_LADDER["rungs"]
+            ladder_hold = float(DEFAULT_EQUITY_LADDER.get("up_hold_days", 5.0))
         res = replay_closed_loop(
             tbl_dict, start_min=s_min, end_min=e_min,
             delay=args.delay, slip_bps=args.slip_bps,
@@ -1208,12 +1274,15 @@ def cmd_run(args):
             daily_stop_pct=args.daily_stop_pct,
             lookback_days=args.lookback_days, rebal_days=args.rebal_days,
             soft_disable_ev=args.soft_disable_ev, revive_ev=args.revive_ev,
+            equity_ladder_rungs=ladder_rungs,
+            equity_ladder_hold_days=ladder_hold,
         )
+        _ltag = f" | ladder={res['end_ladder_rung']}({res['ladder_shifts']} shifts)" if args.equity_ladder else ""
         print(f"\n[3-LAYER CLOSED-LOOP in {res['elapsed_ms']} ms] "
               f"n={res['n']} | WR={res['wr_pct']}% | PnL={res['pnl_u']:+.1f}U ({res['return_pct']:+.1f}%) | "
               f"Final={res['final_eq_u']:.1f}U | Min={res['min_eq_u']:.1f}U | "
               f"MaxDD={res['max_dd_u']:.1f}U ({res['max_dd_pct']}%) [{res['dd_window']}] | "
-              f"EV={res['ev_pct']:+.2f}% | halts={res['halted_days']}d | rebal={res['rebalances']} | soft_off={len(res['end_soft_disabled'])}")
+              f"EV={res['ev_pct']:+.2f}% | halts={res['halted_days']}d | rebal={res['rebalances']} | soft_off={len(res['end_soft_disabled'])}{_ltag}")
     else:
         res = replay_fast(
             tbl_dict, start_min=s_min, end_min=e_min,
@@ -1281,6 +1350,8 @@ def main():
     r.add_argument("--daily-stop-pct", type=float, default=0.15)
     r.add_argument("--soft-disable-ev", type=float, default=-3.0)
     r.add_argument("--revive-ev", type=float, default=0.5)
+    r.add_argument("--equity-ladder", action="store_true",
+                   help="Enable Scheme-1 6-rung wallet-equity hysteresis stake ladder")
     r.add_argument("--by-cell", action="store_true")
     r.set_defaults(func=cmd_run)
 
