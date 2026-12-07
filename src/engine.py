@@ -123,6 +123,8 @@ import itertools
 import json
 import math
 import os
+import pickle
+import signal
 import sys
 import threading
 import time
@@ -232,6 +234,16 @@ ORDER_URL = ("https://www.binance.com/bapi/futures/v2/private/future/"
              "event-contract/place-order")
 TOKEN_PATH = os.path.join(CONTROL_DIR, "token.json")
 ARM_PATH = os.path.join(CONTROL_DIR, "ARM")
+BOOTSTRAP_SNAP_VERSION = "a90_snap_v1"
+BOOTSTRAP_SNAP_MAX_AGE_SEC = 7 * 86400
+_CS_FH_ATTRS = ("csv_fh", "perpvol_fh", "perptbq_fh", "oi_fh")
+_SNAP_ENG_ATTRS = (
+    "hist", "xpulse", "deferred",
+    "_gx", "_ax", "_axb", "_w3",
+    "_gov", "_govu",
+    "htf_cache", "htf_derived", "pce_bounds_cache",
+)
+
 HALT_PATH = os.path.join(CONTROL_DIR, "HALT")
 DISABLE_60M_PATH = os.path.join(CONTROL_DIR, "DISABLE_60M")
 DISABLE_CELLS_PATH = os.path.join(CONFIG_DIR, "DISABLE_CELLS")
@@ -7120,7 +7132,8 @@ class Engine:
             self.eval_ax(cs, idx)
             self.eval_divstoch(cs, idx)
             self.eval_wknd(cs, idx)
-        self.eval_v65_guests(cs, idx)
+        if _GUEST_PLAYS_LIVE:
+            self.eval_v65_guests(cs, idx)
         self.settle_ready(cs)
         if getattr(self, "dyn", None) is not None \
                 and not getattr(self, "_bootstrap_active", False):
@@ -7168,31 +7181,201 @@ class Engine:
             log("bootstrap done: flush suppression lifted, live loop "
                 "takes over through the normal gates")
 
+    def bootstrap_snap_path(self):
+        return os.path.join(RUNTIME_DIR, "bootstrap_snapshot.pkl")
+
+    def save_bootstrap_snapshot(self):
+        """Atomically persist warm indicator & governor state so restarts
+        resume in ~3-5s instead of re-replaying 90 days of 1m bars."""
+        t0 = time.time()
+        try:
+            if any(cs.last_closed_idx is None for cs in self.coins.values()):
+                return False
+            coin_dicts = {}
+            for coin, cs in self.coins.items():
+                d = dict(cs.__dict__)
+                for fh_k in _CS_FH_ATTRS:
+                    d[fh_k] = None
+                coin_dicts[coin] = d
+            eng_state = {}
+            for k in _SNAP_ENG_ATTRS:
+                if hasattr(self, k):
+                    eng_state[k] = getattr(self, k)
+            payload = {
+                "version": BOOTSTRAP_SNAP_VERSION,
+                "saved_at": time.time(),
+                "coins": coin_dicts,
+                "eng": eng_state,
+            }
+            path = self.bootstrap_snap_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = f"{path}.tmp.{os.getpid()}"
+            with open(tmp, "wb") as f:
+                pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, path)
+            sz_mb = os.path.getsize(path) / (1024 * 1024)
+            lms = {c: cs.last_closed_idx for c, cs in self.coins.items()}
+            log(f"bootstrap snapshot saved -> {path} ({sz_mb:.1f} MB in "
+                f"{time.time() - t0:.2f}s, last_idx={lms})")
+            return True
+        except Exception as e:  # noqa: BLE001
+            log(f"bootstrap snapshot save failed ({type(e).__name__}: {e})")
+            return False
+
+    def try_load_bootstrap_snapshot(self):
+        """Fail-closed restore of bootstrap_snapshot.pkl. Any missing/stale/
+        corrupt snapshot safely falls back to full 90-day CSV replay."""
+        if os.environ.get("EC_NO_SNAPSHOT") == "1":
+            log("bootstrap snapshot disabled via EC_NO_SNAPSHOT=1")
+            return False
+        path = self.bootstrap_snap_path()
+        if not os.path.exists(path):
+            return False
+        t0 = time.time()
+        try:
+            with open(path, "rb") as f:
+                payload = pickle.load(f)
+            if not isinstance(payload, dict) or \
+                    payload.get("version") != BOOTSTRAP_SNAP_VERSION:
+                log("bootstrap snapshot version mismatch; falling back to full replay")
+                return False
+            age = time.time() - float(payload.get("saved_at") or 0.0)
+            if age < -300 or age > BOOTSTRAP_SNAP_MAX_AGE_SEC:
+                log(f"bootstrap snapshot stale (age={age:.0f}s); falling back to full replay")
+                return False
+            coin_dicts = payload.get("coins") or {}
+            if set(coin_dicts.keys()) != set(self.coins.keys()):
+                log("bootstrap snapshot coin set mismatch; falling back to full replay")
+                return False
+            for coin, d in coin_dicts.items():
+                if d.get("last_closed_idx") is None:
+                    log(f"bootstrap snapshot missing last_closed_idx for {coin}; falling back")
+                    return False
+            for coin, d in coin_dicts.items():
+                cs = self.coins[coin]
+                cs.__dict__.update(d)
+                for fh_k in _CS_FH_ATTRS:
+                    setattr(cs, fh_k, None)
+                cs.csv_path = os.path.join(DATA_DIR, f"bars_{coin}.csv")
+                cs.perpvol_path = os.path.join(DATA_DIR, f"perpvol_{coin}.csv")
+                cs.perptbq_path = os.path.join(DATA_DIR, f"perptbq_{coin}.csv")
+                cs.oi_path = os.path.join(DATA_DIR, f"oi_{coin}.csv")
+            for k, v in (payload.get("eng") or {}).items():
+                if k in _SNAP_ENG_ATTRS:
+                    setattr(self, k, v)
+            lms = {c: cs.last_closed_idx for c, cs in self.coins.items()}
+            log(f"bootstrap snapshot restored in {time.time() - t0:.2f}s "
+                f"(age={age:.0f}s, last_idx={lms})")
+            return True
+        except Exception as e:  # noqa: BLE001
+            log(f"bootstrap snapshot load failed ({type(e).__name__}: {e}); "
+                f"falling back to full replay")
+            return False
+
+    def _replay_csv_incremental(self, cs):
+        """Fast tail replay of bars_*.csv rows strictly newer than cs.last_closed_idx."""
+        if not os.path.exists(cs.csv_path) or cs.last_closed_idx is None:
+            return 0
+        last_qv = max(cs.qv) if cs.qv else -1
+        if os.path.exists(cs.perpvol_path):
+            with open(cs.perpvol_path) as f:
+                r = csv.reader(f); next(r, None)
+                for row in r:
+                    try:
+                        idx = int(row[0]) // MIN_MS
+                        if idx > last_qv:
+                            cs.qv[idx] = float(row[1])
+                    except (ValueError, IndexError):
+                        continue
+        last_tbq = max(cs.tbq) if cs.tbq else -1
+        if os.path.exists(cs.perptbq_path):
+            with open(cs.perptbq_path) as f:
+                r = csv.reader(f); next(r, None)
+                for row in r:
+                    try:
+                        idx = int(row[0]) // MIN_MS
+                        if idx > last_tbq:
+                            cs.tbq[idx] = float(row[1])
+                    except (ValueError, IndexError):
+                        continue
+        if cs.coin == "BTCUSDT" and os.path.exists(cs.oi_path):
+            last_oi = cs.oi_keys[-1] if cs.oi_keys else -1
+            with open(cs.oi_path) as f:
+                r = csv.reader(f); next(r, None)
+                for row in r:
+                    try:
+                        idx = int(row[0]) // MIN_MS
+                        if idx > last_oi:
+                            if idx not in cs.oi:
+                                bisect.insort(cs.oi_keys, idx)
+                            cs.oi[idx] = float(row[1])
+                    except (ValueError, IndexError):
+                        continue
+        base_idx = cs.last_closed_idx
+        replayed = 0
+        with open(cs.csv_path) as f:
+            r = csv.reader(f); next(r, None)
+            for row in r:
+                try:
+                    open_ms = int(row[0])
+                except (ValueError, IndexError):
+                    continue
+                if open_ms // MIN_MS <= base_idx:
+                    continue
+                ohlc = (float(row[1]), float(row[2]), float(row[3]), float(row[4]))
+                self._ingest(cs, open_ms, ohlc, write_csv=False, count_gaps=False)
+                replayed += 1
+        log(f"{cs.coin}: incremental csv catchup done (+{replayed} bars, "
+            f"last_idx={cs.last_closed_idx})")
+        return replayed
+
     def _bootstrap_inner(self):
-        for cs in self.coins.values():
-            if not os.path.exists(cs.csv_path):
-                self.build_bars_from_seed(cs)
-            cs.csv_fh = open(cs.csv_path, "a")
-            # v3: perp volume is an input on BOTH coins (BTC trap
-            # bands, vsBrkR/vsClxR, BTC ax_state vratio)
-            self.ensure_perpvol_history(cs)
-            cs.perpvol_fh = open(cs.perpvol_path, "a")
-            self.ensure_perptbq_history(cs)
-            cs.perptbq_fh = open(cs.perptbq_path, "a")
-            if cs.coin == "BTCUSDT":
-                self.load_oi(cs)
-                if not os.path.exists(cs.oi_path):
-                    with open(cs.oi_path, "w") as f:
-                        f.write("ts_ms,oi_value\n")
-                cs.oi_fh = open(cs.oi_path, "a")
-            self.replay_csv(cs)
-            self.gap_fill(cs)
-            if cs.last_closed_idx is not None:
-                cut = cs.last_closed_idx - 45 * 1440
-                for k in [k for k in cs.qv if k < cut]:
-                    del cs.qv[k]
-                for k in [k for k in cs.tbq if k < cut]:
-                    del cs.tbq[k]
+        restored = self.try_load_bootstrap_snapshot()
+        if restored:
+            for cs in self.coins.values():
+                if not os.path.exists(cs.csv_path):
+                    self.build_bars_from_seed(cs)
+                cs.csv_fh = open(cs.csv_path, "a")
+                cs.perpvol_fh = open(cs.perpvol_path, "a")
+                cs.perptbq_fh = open(cs.perptbq_path, "a")
+                if cs.coin == "BTCUSDT":
+                    if not os.path.exists(cs.oi_path):
+                        with open(cs.oi_path, "w") as f:
+                            f.write("ts_ms,oi_value\n")
+                    cs.oi_fh = open(cs.oi_path, "a")
+                self._replay_csv_incremental(cs)
+                self.gap_fill(cs)
+                if cs.last_closed_idx is not None:
+                    cut = cs.last_closed_idx - 45 * 1440
+                    for k in [k for k in cs.qv if k < cut]:
+                        del cs.qv[k]
+                    for k in [k for k in cs.tbq if k < cut]:
+                        del cs.tbq[k]
+        else:
+            for cs in self.coins.values():
+                if not os.path.exists(cs.csv_path):
+                    self.build_bars_from_seed(cs)
+                cs.csv_fh = open(cs.csv_path, "a")
+                # v3: perp volume is an input on BOTH coins (BTC trap
+                # bands, vsBrkR/vsClxR, BTC ax_state vratio)
+                self.ensure_perpvol_history(cs)
+                cs.perpvol_fh = open(cs.perpvol_path, "a")
+                self.ensure_perptbq_history(cs)
+                cs.perptbq_fh = open(cs.perptbq_path, "a")
+                if cs.coin == "BTCUSDT":
+                    self.load_oi(cs)
+                    if not os.path.exists(cs.oi_path):
+                        with open(cs.oi_path, "w") as f:
+                            f.write("ts_ms,oi_value\n")
+                    cs.oi_fh = open(cs.oi_path, "a")
+                self.replay_csv(cs)
+                self.gap_fill(cs)
+                if cs.last_closed_idx is not None:
+                    cut = cs.last_closed_idx - 45 * 1440
+                    for k in [k for k in cs.qv if k < cut]:
+                        del cs.qv[k]
+                    for k in [k for k in cs.tbq if k < cut]:
+                        del cs.tbq[k]
         if not self.recon.get("pending") and not self.recon.get("flows"):
             self.recon_snapshot("startup")
         if self._60m_disabled():
@@ -7475,6 +7658,8 @@ class Engine:
         # bar. Hold the close-triggered pass until the bar settles.
         settle_until = None
         while True:
+            if getattr(self, "_shutdown_requested", False):
+                return
             now = time.time()
             if now >= end:
                 return
@@ -7540,6 +7725,19 @@ class Engine:
         except Exception as e:  # noqa: BLE001
             log(f"governance pre-advance failed: "
                 f"{type(e).__name__}: {e}")
+        self.save_bootstrap_snapshot()
+        self._shutdown_requested = False
+
+        def _on_term(signum, _frame):
+            self._shutdown_requested = True
+            self._ws_wake.set()
+            log(f"signal {signum} received: scheduling graceful state + snapshot flush")
+
+        for _sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(_sig, _on_term)
+            except Exception:  # noqa: BLE001
+                pass
         log(f"stake config: {STAKE_U}U ({STAKE_CFG_NOTE}); win pays "
             f"stake x payout (10m +{0.8 * STAKE_U:.1f}U / 30m "
             f"+{0.85 * STAKE_U:.1f}U / 60m +{0.85 * STAKE_U:.1f}U) lose "
@@ -7576,7 +7774,8 @@ class Engine:
         self._ws_start()
         n = 0
         last_beat = 0.0
-        while True:
+        last_snap = time.time()
+        while not getattr(self, "_shutdown_requested", False):
             try:
                 self.poll_once()
                 # poll_once attempts the flush before its TF update,
@@ -7621,6 +7820,9 @@ class Engine:
                             f"latency={_now - (_m + 1) * 60:.2f}")
                     self._timing_lb = _lb
             n += 1
+            if time.time() - last_snap >= 1800:
+                last_snap = time.time()
+                self.save_bootstrap_snapshot()
             if n % 15 == 0 or time.time() - last_beat >= 300:
                 last_beat = time.time()
                 try:
@@ -7653,7 +7855,16 @@ class Engine:
                     f"recon_pend={len(self.recon.get('pending', []))} "
                     f"counters={self.counters}")
                 self.cleanup_journals()
+            if getattr(self, "_shutdown_requested", False):
+                break
             self._event_wait(POLL_SEC)
+        log("graceful shutdown: flushing state and bootstrap snapshot...")
+        try:
+            self.save_state()
+        except Exception:  # noqa: BLE001
+            pass
+        self.save_bootstrap_snapshot()
+        log("graceful shutdown complete")
 
 
 
@@ -7866,6 +8077,7 @@ PLAY_PRIO["eth_wknd_fade30"] = 0.12039355992844364
 V65_NO_D30 = False
 GUEST_FAM = {'v65_oi1': 'OI', 'v65_oi2': 'OI', 'v65_oi3': 'OI', 'v65_oi4': 'OI', 'v65_oi5': 'OI', 'v65_oi6': 'OI', 'v65_wk1': 'WK', 'v65_wk2': 'WK', 'v65_wk3': 'WK', 'v65_wk4': 'WK', 'v65_wk5': 'WK', 'v65_wk6': 'WK', 'v65_wk7': 'WK', 'v65_wk8': 'WK', 'v65_wk9': 'WK', 'v65_wk10': 'WK', 'v65_wk11': 'WK'}
 GUEST_PLAYS = frozenset(GUEST_FAM)
+_GUEST_PLAYS_LIVE = any(p in CELL_BY_PLAY for p in GUEST_PLAYS)
 # Guest generation caliber (census): candidates exist only from the
 # census anchor start; thresholds/sample state warm over full history
 # but emission + cooldown start at this ms (scan filter-then-cooldown).
