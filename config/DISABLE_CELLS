@@ -1,0 +1,8 @@
+# Hot-read disabled cells list (one play name per line).
+# Removing a line restores that cell immediately without restart.
+#
+# v4_56 (TF_BTCETH_W60_q99_10m_keep_counter):
+# Disabled 2026-12-07 after 7-year audit (2020-2026): lost in 6 consecutive
+# years (2021-2026, -15,624U total) and remained negative even at +0s/+1s
+# instant execution. ETH-native TF cells v4_55 and v4_57 remain ENABLED.
+v4_56

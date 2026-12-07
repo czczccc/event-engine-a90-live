@@ -1,0 +1,19 @@
+[Unit]
+Description=Binance Web Session Keepalive & Token Sync (CDP 127.0.0.1:9222 -> control/token.json)
+After=binance-browser.service network-online.target
+Requires=binance-browser.service
+
+[Service]
+Type=simple
+Nice=10
+WorkingDirectory=/opt/event-engine-a90-live/session
+Environment=CDP_HOST=127.0.0.1
+Environment=CDP_PORT=9222
+Environment=KEEPALIVE_INTERVAL_SEC=300
+Environment=KEEPALIVE_JITTER_SEC=45
+ExecStart=/usr/bin/env node /opt/event-engine-a90-live/session/token_keepalive.mjs
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

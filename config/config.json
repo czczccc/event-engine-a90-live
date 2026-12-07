@@ -1,0 +1,30 @@
+{
+  "VOL_GATE_ENABLED": true,
+  "VOL_GATE_T": 0.0012704515462414628,
+  "FAST_PATH_ENABLED": true,
+  "GOV_FLIP_ORDERS": false,
+  "CLOSE_DELAY_SEC": 1.5,
+  "arbiter_mode": "arbiter",
+  "armed": true,
+  "composition": "a90-20261207-dynamic3l",
+  "mode": "live",
+  "stake_u": 10,
+  "tiering": {
+    "mode": "group_roll",
+    "stakes_u": [5, 10, 10],
+    "state_file": "tier_state.json"
+  },
+  "dynamic_loop": {
+    "enabled": true,
+    "auto_apply": true,
+    "vol_half_q": 0.75,
+    "vol_stop_q": 0.90,
+    "emergency_daily_stop_pct": 0.35,
+    "bankroll_ref_u": 100.0,
+    "lookback_days": 60,
+    "rebal_days": 14,
+    "min_cell_n": 15,
+    "soft_disable_ev_pct": -3.0,
+    "revive_ev_pct": 0.5
+  }
+}

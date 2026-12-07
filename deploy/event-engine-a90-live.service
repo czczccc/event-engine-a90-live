@@ -1,0 +1,18 @@
+[Unit]
+Description=Event-contract live engine a90 (3-layer dynamic closed-loop)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Nice=-5
+WorkingDirectory=/opt/event-engine-a90-live
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/event-engine-a90-live/run.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,267 @@
+{
+ "generated_at": "2026-11-17T06:42:29.964102+00:00",
+ "mode": "group_roll",
+ "asof": 1793657920,
+ "window_days": 90,
+ "source": "kept",
+ "n_window_bets": 9149,
+ "group_tiers": {
+  "ETH|F24|10": 0,
+  "BTC|F4|10": 0,
+  "BTC|F2|10": 0,
+  "BTC|F8|10": 0,
+  "BTC|AX|10": 0,
+  "ETH|TF|10": 1,
+  "BTC|C1G|10": 1,
+  "ETH|F5|10": 1,
+  "BTC|fbk|10": 1,
+  "ETH|F4|10": 1,
+  "ETH|fbk|10": 1,
+  "ETH|AX|10": 2,
+  "ETH|U30|30": 2,
+  "BTC|F5|10": 2,
+  "ETH|vsClxR|60": 2,
+  "ETH|D30|30": 2,
+  "ETH|runM|30": 2,
+  "BTC|D30|30": 2,
+  "ETH|PC|60": 2,
+  "BTC|vsBrkR|10": 2,
+  "ETH|fbk|30": 2,
+  "BTC|clxR|30": 2,
+  "ETH|runM|60": 2,
+  "BTC|oiF|30": 2,
+  "BTC|xPulseR|60": 2,
+  "BTC|GX|60": 2,
+  "ETH|PC|10": 2,
+  "ETH|clxR|30": 2,
+  "BTC|fbk|30": 2,
+  "BTC|vsBrkR|30": 2,
+  "ETH|vsBrkR|30": 2,
+  "BTC|U30|30": 2,
+  "BTC|fbk|60": 2,
+  "BTC|vsBrkR|60": 1,
+  "ETH|fbk|60": 2,
+  "ETH|F8|10": 1,
+  "BTC|AX|30": 1,
+  "BTC|TP|10": 2
+ },
+ "governor_tiers": {
+  "ETH|U30|30": 2,
+  "ETH|D30|30": 2,
+  "BTC|D30|30": 2,
+  "BTC|U30|30": 2,
+  "ETH|U30": 2,
+  "ETH|D30": 2,
+  "BTC|D30": 2,
+  "BTC|U30": 2
+ },
+ "cell_tiers": {
+  "C1G__L1a_trend41d_strong_dn__xL5keep": 1,
+  "xPulseR_eth2btc|BTC|60__L1a_vol4h_hi__xL5keep": 2,
+  "PCE": 2,
+  "fbk24w2_all|BTC|60__L1a_sign1d_dn": 2,
+  "PC60E": 2,
+  "fbk8w2_all|ETH|10": 1,
+  "clxR|BTC|30__L1a_pos4h_lo": 2,
+  "fbk4w5_all|BTC|60__L1a_vol1d_hi": 2,
+  "clxR|ETH|30__L1a_pos1d_hi": 2,
+  "fbk24w5_all|BTC|60": 2,
+  "runM_n4_q85_r|ETH|60__L1a_vol1d_hi": 2,
+  "fbk8w5_all|ETH|10": 1,
+  "F4E": 1,
+  "fbk4x2_all|ETH|10": 1,
+  "fbk4w2_all|ETH|60__L1a_combo_du": 2,
+  "fbk4w2_all|BTC|60__L1a_vol4h_hi": 2,
+  "F5E": 1,
+  "fbk4_all|ETH|30__L1a_pos4h_hi": 2,
+  "fbk4w5_all|BTC|60__L1a_vol4h_hi": 2,
+  "xPulseR_eth2btc|BTC|60__L1a_vol1d_lo": 2,
+  "C1G__L5keep": 1,
+  "fbk8w5_all|BTC|60": 2,
+  "C1G__L1a_vol4h_mid": 1,
+  "clxR|BTC|30__L1a_combo_du": 2,
+  "fbk8w2_all|BTC|60": 2,
+  "fbk24w5_all|ETH|60__L1a_vol4h_mid": 2,
+  "fbk24_all|ETH|30": 2,
+  "vsBrkR|ETH|30__L1a_trend44h_strong_up": 2,
+  "F5B": 2,
+  "F24E__L1a_vol4h_loX": 0,
+  "fbk24_all|BTC|30": 2,
+  "fbk4w4_all|ETH|30": 2,
+  "fbk4w2_all|ETH|60__L1a_align4h_against": 2,
+  "runM_n3_q95_r|ETH|30": 2,
+  "fbk8w2_all|BTC|10": 1,
+  "fbk4w2_all|ETH|60__L1a_combo_duX__xL5keep": 2,
+  "fbk4w6_all|BTC|60": 2,
+  "fbk4x2_all|BTC|10": 1,
+  "vsBrkR|BTC|10": 2,
+  "fbk8w6_all|BTC|10__L1a_vol4h_hiX": 1,
+  "oiF|BTC|30": 2,
+  "fbk24w5_all|BTC|10": 1,
+  "runM_n4_q85_r|ETH|60__L5keep": 2,
+  "fbk8w5_all|ETH|60": 2,
+  "fbk8w2_all|BTC|30__L1a_vol1d_hiX": 2,
+  "F8B__L1a_combo_udX": 0,
+  "fbk8_all|ETH|30": 2,
+  "F2B": 0,
+  "fbk2w2_all|BTC|30": 2,
+  "vsBrkR|BTC|30": 2,
+  "F4B": 0,
+  "fbk8w4_all|ETH|60": 2,
+  "vsClxR|ETH|60": 2,
+  "vsBrkR|BTC|60": 1,
+  "TF_ETHETH_W60_q995_10m_keep_counter": 1,
+  "TF_BTCETH_W60_q99_10m_keep_counter": 1,
+  "TF_ETHETH_W30_q99_10m_combo": 1,
+  "F8E": 1,
+  "GX_BTC_15m_BF_H60": 2,
+  "AX_ETH_W30q95_S10": 2,
+  "AX_BTC_W30q95_S10": 0
+ },
+ "group_detail": {
+  "BTC|AX|10": {
+   "n": 384,
+   "ev": 0.0219
+  },
+  "BTC|C1G|10": {
+   "n": 117,
+   "ev": 0.0462
+  },
+  "BTC|D30|30": {
+   "n": 62,
+   "ev": 0.1339
+  },
+  "BTC|F2|10": {
+   "n": 1544,
+   "ev": -0.0126
+  },
+  "BTC|F4|10": {
+   "n": 631,
+   "ev": -0.0342
+  },
+  "BTC|F5|10": {
+   "n": 422,
+   "ev": 0.0773
+  },
+  "BTC|F8|10": {
+   "n": 83,
+   "ev": -0.0024
+  },
+  "BTC|GX|60": {
+   "n": 66,
+   "ev": 0.2614
+  },
+  "BTC|U30|30": {
+   "n": 70,
+   "ev": 0.3214
+  },
+  "BTC|clxR|30": {
+   "n": 134,
+   "ev": 0.1597
+  },
+  "BTC|fbk|10": {
+   "n": 158,
+   "ev": 0.0481
+  },
+  "BTC|fbk|30": {
+   "n": 97,
+   "ev": 0.2778
+  },
+  "BTC|fbk|60": {
+   "n": 136,
+   "ev": 0.3331
+  },
+  "BTC|oiF|30": {
+   "n": 126,
+   "ev": 0.1746
+  },
+  "BTC|vsBrkR|10": {
+   "n": 266,
+   "ev": 0.1504
+  },
+  "BTC|vsBrkR|30": {
+   "n": 30,
+   "ev": 0.295
+  },
+  "BTC|vsBrkR|60": {
+   "n": 16,
+   "ev": 0.3875
+  },
+  "BTC|xPulseR|60": {
+   "n": 69,
+   "ev": 0.2333
+  },
+  "ETH|AX|10": {
+   "n": 374,
+   "ev": 0.0684
+  },
+  "ETH|D30|30": {
+   "n": 45,
+   "ev": 0.11
+  },
+  "ETH|F24|10": {
+   "n": 36,
+   "ev": -0.15
+  },
+  "ETH|F4|10": {
+   "n": 296,
+   "ev": 0.052
+  },
+  "ETH|F5|10": {
+   "n": 572,
+   "ev": 0.0479
+  },
+  "ETH|F8|10": {
+   "n": 1,
+   "ev": 0.8
+  },
+  "ETH|PC|10": {
+   "n": 84,
+   "ev": 0.2643
+  },
+  "ETH|PC|60": {
+   "n": 156,
+   "ev": 0.1503
+  },
+  "ETH|TF|10": {
+   "n": 1643,
+   "ev": 0.0398
+  },
+  "ETH|U30|30": {
+   "n": 50,
+   "ev": 0.073
+  },
+  "ETH|clxR|30": {
+   "n": 203,
+   "ev": 0.2667
+  },
+  "ETH|fbk|10": {
+   "n": 400,
+   "ev": 0.0665
+  },
+  "ETH|fbk|30": {
+   "n": 201,
+   "ev": 0.1505
+  },
+  "ETH|fbk|60": {
+   "n": 68,
+   "ev": 0.5235
+  },
+  "ETH|runM|30": {
+   "n": 163,
+   "ev": 0.1236
+  },
+  "ETH|runM|60": {
+   "n": 217,
+   "ev": 0.1726
+  },
+  "ETH|vsBrkR|30": {
+   "n": 83,
+   "ev": 0.3151
+  },
+  "ETH|vsClxR|60": {
+   "n": 146,
+   "ev": 0.0897
+  }
+ }
+}

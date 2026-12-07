@@ -1,0 +1,18 @@
+[Unit]
+Description=Binance Persistent Chromium Session (chrome-headless-shell, CDP 127.0.0.1:9222)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+Nice=10
+CapabilityBoundingSet=
+WorkingDirectory=/opt/event-engine-a90-live/session
+PIDFile=/opt/event-engine-a90-live/runtime/binance_browser.pid
+ExecStart=/opt/event-engine-a90-live/session/browser_ctl.sh start-keepalive
+ExecStop=/opt/event-engine-a90-live/session/browser_ctl.sh stop
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

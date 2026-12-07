@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "smtp_host": "smtp.qq.com",
+  "smtp_port": 465,
+  "use_ssl": true,
+  "sender": "你的QQ号@qq.com",
+  "auth_code": "填写QQ邮箱16位SMTP授权码(不是QQ密码)",
+  "recipients": [
+    "你的QQ号@qq.com"
+  ],
+  "subject_prefix": "[事件合约实盘]",
+  "timeout_sec": 15
+}

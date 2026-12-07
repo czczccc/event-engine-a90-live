@@ -1,0 +1,25 @@
+# Large public market-data feeds (kept on disk, not in git objects)
+data/*.csv
+data/*.bin
+
+# Python & local backtest cache
+__pycache__/
+*.py[cod]
+tools/.cache/
+
+# Secrets & live control markers
+config/email.json
+control/token.json
+control/HALT
+control/DISABLE_60M
+control/TOKEN_EXPIRED
+control/RECON_MISMATCH
+
+# Node session dependencies
+session/node_modules/
+
+# Runtime state & logs
+runtime/*
+!runtime/.gitkeep
+logs/*
+!logs/.gitkeep
