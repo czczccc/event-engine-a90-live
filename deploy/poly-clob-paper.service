@@ -1,0 +1,16 @@
+[Unit]
+Description=Polymarket / Gate CLOB Real-Orderbook Paper Simulator (Anti-Markup Gate)
+After=network-online.target event-engine-a90-paper.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/event-engine-a90-paper
+ExecStart=/usr/bin/python3 -u /opt/event-engine-a90-paper/src/poly_paper.py --base-dir /opt/event-engine-a90-paper --runtime-dir /opt/event-engine-a90-paper/runtime_poly --host 127.0.0.1 --port 18099
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
