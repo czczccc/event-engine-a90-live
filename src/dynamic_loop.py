@@ -55,6 +55,7 @@ DEFAULT_EQUITY_LADDER = {
 DEFAULT_CFG = {
     "enabled": True,
     "auto_apply": True,
+    "cross_coin_vol_gate": True,
     "vol_half_q": 0.75,
     "vol_stop_q": 0.90,
     "emergency_daily_stop_pct": 0.15,
@@ -286,6 +287,15 @@ class DynamicLoopManager:
     def effective_vol_half_T(self):
         v = self._state.get("vol_half_T")
         return float(v) if (isinstance(v, (int, float)) and v > 0) else DEFAULT_VOL_HALF_T
+
+    def cross_coin_vol_enabled(self):
+        """G1b cross-coin vol linkage: apply max(BTC, ETH) vol60 to both stop & half-stake gates."""
+        cfg = self.load_cfg()
+        return bool(
+            cfg.get("enabled", True)
+            and cfg.get("auto_apply", True)
+            and cfg.get("cross_coin_vol_gate", True)
+        )
 
     def should_half_stake(self, vol60):
         if not self.is_enabled() or vol60 is None:

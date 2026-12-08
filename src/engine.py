@@ -5658,6 +5658,26 @@ class Engine:
                 del self._vol60_cache[k]
         return v
 
+    def _effective_vol60(self, coin, sig_bar):
+        """Return own-coin vol60, or cross-coin max(BTC, ETH) vol60 when
+        G1b cross_coin_vol_gate is enabled (validated across 2021-2026)."""
+        v = self._vol60(coin, sig_bar)
+        if v is None:
+            return None
+        dyn = getattr(self, "dyn", None)
+        if dyn is None or not dyn.cross_coin_vol_enabled():
+            return v
+        vmax = v
+        for oc in self.coins:
+            if oc == coin:
+                continue
+            ov = self._vol60(oc, sig_bar)
+            if ov is None:
+                ov = self._vol60(oc, sig_bar - 1)
+            if ov is not None and ov > vmax:
+                vmax = ov
+        return vmax
+
     def _vol_gate_drop(self, c):
         """a90 gate on one expanded candidate. Returns
         (drop, vol60, sig_bar, T): drop=True iff the candidate must
@@ -5681,7 +5701,7 @@ class Engine:
             sig_bar = self._gov_cand_ms(c) // MIN_MS - 1
         except Exception:  # noqa: BLE001 - unmappable candidate
             return True, None, None, t
-        v = self._vol60(c["coin"], sig_bar)
+        v = self._effective_vol60(c["coin"], sig_bar)
         if v is None or v > t:
             return True, v, sig_bar, t
         return False, v, sig_bar, t
@@ -6202,7 +6222,7 @@ class Engine:
                 _stake = _eq_stakes[_tier]
                 if _eq_rung is not None:
                     _tmode = f"equity_ladder:{_eq_rung}"
-            _v60_now = self._vol60(coin, trig_idx - 1)
+            _v60_now = self._effective_vol60(coin, trig_idx - 1)
             if _dyn.should_half_stake(_v60_now):
                 _stake = max(5, int(_stake) // 2)
                 _half_stake = True
