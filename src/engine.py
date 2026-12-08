@@ -420,7 +420,7 @@ def _load_stake():
     10U hid a misconfiguration. The sanctioned live value
     stake_u=5 boots unchanged."""
     try:
-        with open(CONFIG_PATH) as f:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
             v = json.load(f).get("stake_u")
     except FileNotFoundError:
         return 10, "config.json absent, default 10"
@@ -448,7 +448,7 @@ LOSE_PNL_U = -float(STAKE_U)            # loss costs the whole stake
 # shape measured in TIER_SHAPE.md - mid 15->10 is the key lever).
 def _v6_cfg():
     try:
-        with open(CONFIG_PATH) as f:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
             return json.load(f)
     except Exception:  # noqa: BLE001
         return {}
@@ -477,7 +477,7 @@ def _load_json_hot(path, cache):
         return cache["data"]
     if cache["mtime"] != m:
         try:
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 cache["data"] = json.load(f)
             cache["mtime"] = m
         except Exception as e:  # noqa: BLE001
@@ -1020,7 +1020,7 @@ def _load_arbiter_mode():
     """(mode, note) from config.json "arbiter_mode"; an absent or
     invalid key -> "off" (pre-install behavior is the default)."""
     try:
-        with open(CONFIG_PATH) as f:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
             v = json.load(f).get("arbiter_mode")
         if v in ("off", "dual", "arbiter"):
             return v, f"config.json arbiter_mode={v}"
@@ -1067,7 +1067,7 @@ def _load_vol_gate():
         return (_VOL_GATE_CACHE["enabled"], _VOL_GATE_CACHE["T"],
                 "vol gate cached")
     try:
-        with open(CONFIG_PATH) as f:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
             cfg = json.load(f)
     except Exception as e:  # noqa: BLE001
         return (_VOL_GATE_CACHE["enabled"], _VOL_GATE_CACHE["T"],
@@ -1123,7 +1123,7 @@ def _load_fast_cfg():
         return (_FAST_CFG_CACHE["fast_path"], _FAST_CFG_CACHE["gov_flip"],
                 _FAST_CFG_CACHE["close_delay"])
     try:
-        with open(CONFIG_PATH) as f:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
             cfg = json.load(f)
     except Exception:  # noqa: BLE001
         return (_FAST_CFG_CACHE["fast_path"], _FAST_CFG_CACHE["gov_flip"],
@@ -1454,7 +1454,7 @@ class Engine:
         rec.setdefault("ts_utc", datetime.now(timezone.utc).isoformat())
         day = rec["ts_utc"][:10]
         path = os.path.join(self.journal_dir, f"journal-{day}.jsonl")
-        with open(path, "a") as f:
+        with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         return rec
 
@@ -5706,7 +5706,7 @@ class Engine:
             return True, v, sig_bar, t
         return False, v, sig_bar, t
 
-    def _dyn_record_shadows(self, expanded, m):
+    def _dyn_record_shadows(self, expanded, m, entry_ts=None):
         """Record vol-eligible, conflict-free signals into the Medium-layer
         shadow ledger (including soft-disabled plays so they can revive)."""
         dyn = getattr(self, "dyn", None)
@@ -5742,6 +5742,7 @@ class Engine:
                     pl, cell["cell_id"], coin, cell["H"], c["dir"],
                     cell["payout"], m, ep,
                     is_soft_disabled=dyn.is_soft_disabled(pl),
+                    entry_ts=entry_ts,
                 )
 
     # ---------- fast-path intrabar dispatch (2026-12-07) ----------
@@ -5820,7 +5821,8 @@ class Engine:
                         if CELL_BY_PLAY[c["play"]]["H"] != 60]
         if not expanded:
             return
-        self._dyn_record_shadows(expanded, m)
+        _fp_entry_ts = ((float(trigger_ms) / 1000.0) if trigger_ms is not None else time.time()) + 2.0
+        self._dyn_record_shadows(expanded, m, entry_ts=_fp_entry_ts)
         if getattr(self, "dyn", None) is not None:
             kept = []
             for c in expanded:
@@ -6032,7 +6034,8 @@ class Engine:
                         if CELL_BY_PLAY[c["play"]]["H"] != 60]
         if not expanded:
             return
-        self._dyn_record_shadows(expanded, m)
+        _cl_entry_ts = float((m + 1) * 60) + 3.0
+        self._dyn_record_shadows(expanded, m, entry_ts=_cl_entry_ts)
         if getattr(self, "dyn", None) is not None:
             kept = []
             for c in expanded:
@@ -6966,7 +6969,7 @@ class Engine:
         if cache is not None and cache[0] == mt:
             return cache[1]
         try:
-            with open(DISABLE_CELLS_PATH) as f:
+            with open(DISABLE_CELLS_PATH, encoding="utf-8") as f:
                 cells = tuple(sorted(
                     {ln.strip() for ln in f
                      if ln.strip() and not ln.startswith("#")}))
@@ -7511,6 +7514,9 @@ class Engine:
                 else:
                     cs.partial = (idx,) + ohlc
                     cs.partial_ts = time.time()
+                    if getattr(self, "dyn", None) is not None \
+                            and not getattr(self, "_bootstrap_active", False):
+                        self.dyn.observe_price(cs.coin, cs.partial_ts, ohlc[3])
                     for w in cs.windows:
                         if not w["decided"] and w["start"] <= idx <= w["end"]:
                             self.eval_window_bar(cs, w, idx, ohlc)
@@ -8006,6 +8012,9 @@ class Engine:
             ohlc = (o, h, l, c)
             cs.partial = (idx,) + ohlc
             cs.partial_ts = time.time()
+            if getattr(self, "dyn", None) is not None \
+                    and not getattr(self, "_bootstrap_active", False):
+                self.dyn.observe_price(cs.coin, cs.partial_ts, ohlc[3])
             for w in cs.windows:
                 if not w["decided"] and w["start"] <= idx <= w["end"]:
                     self.eval_window_bar(cs, w, idx, ohlc)
@@ -8264,7 +8273,7 @@ L5_STEP = 300000             # 5 minutes in ms
 _cfg_mode = None
 if os.path.exists(CONFIG_PATH):
     try:
-        with open(CONFIG_PATH) as _f:
+        with open(CONFIG_PATH, encoding="utf-8") as _f:
             _cfg_mode = json.load(_f).get("mode")
     except Exception:
         _cfg_mode = None

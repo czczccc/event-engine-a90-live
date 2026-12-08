@@ -38,6 +38,16 @@ from datetime import datetime, timezone
 DEFAULT_VOL_STOP_T = 0.0012704515462414628
 DEFAULT_VOL_HALF_T = 0.00095
 
+# Delayed-strike shadow caliber (matches fast_backtest --delay 2s and
+# tools/bootstrap_dynamic_state.py): entry = index price at trigger + 2s for
+# intrabar fast-path signals and at minute close + 3s for close-confirmed
+# signals; exit = entry time + H minutes.
+SHADOW_FAST_DELAY_SEC = 2
+SHADOW_CLOSE_DELAY_SEC = 3
+# A price sample more than this many seconds after its target second cannot
+# stand in for it (covers the 60s bar-close fallback); the shadow is voided.
+SHADOW_MAX_LAG_SEC = 90
+
 DEFAULT_EQUITY_LADDER = {
     "enabled": False,
     "up_hold_days": 3.0,
@@ -311,6 +321,7 @@ class DynamicLoopManager:
         self._vol_seen_min = {}      # coin -> last recorded minute idx
         self._shadow_pending = []    # list of dicts awaiting expiry settlement
         self._shadow_ledger = []     # list of (settle_ts, play, cell_id, unit_pnl, is_soft)
+        self._shadow_voids = 0       # delayed-strike shadows dropped on a stale price feed
 
         # Current UTC-day live telemetry (for emergency stop & daily Chinese report)
         self._day_str = _utc_day()
@@ -836,59 +847,127 @@ class DynamicLoopManager:
                 pass
 
     def record_shadow_open(self, play, cell_id, coin, H, direction, pr,
-                           trig_idx, entry_px, is_soft_disabled=False):
-        """Queue a shadow trade (tracked even when soft-disabled for revival)."""
-        if entry_px is None or entry_px <= 0:
+                           trig_idx, entry_px, is_soft_disabled=False,
+                           entry_ts=None):
+        """Queue a shadow trade (tracked even when soft-disabled for revival).
+
+        entry_ts (epoch sec) selects the delayed-strike caliber used by
+        fast_backtest --delay 2s and bootstrap_dynamic_state.py: the entry
+        price is the first index price observed at/after entry_ts and the
+        exit price the first one at/after entry_ts + H*60 (see
+        observe_price).  Without entry_ts the legacy caliber is kept
+        (entry_px now, exit at the close of bar trig_idx + H)."""
+        if entry_ts is None and (entry_px is None or entry_px <= 0):
             return
         with self._lock:
             key = (play, coin, int(trig_idx))
             for x in self._shadow_pending:
                 if x["key"] == key:
                     return
-            self._shadow_pending.append({
+            o = {
                 "key": key, "play": play, "cid": cell_id, "coin": coin,
                 "settle_idx": int(trig_idx) + int(H),
                 "dir": 1 if direction > 0 else -1,
-                "pr": float(pr), "entry": float(entry_px),
+                "pr": float(pr), "entry": None,
                 "sd": bool(is_soft_disabled),
-            })
+            }
+            if entry_ts is not None:
+                o["entry_ts"] = float(entry_ts)
+                o["exit_ts"] = float(entry_ts) + int(H) * 60
+            else:
+                o["entry"] = float(entry_px)
+            self._shadow_pending.append(o)
+
+    @staticmethod
+    def _shadow_upnl(o, exit_px):
+        sg = o["dir"] * (float(exit_px) - o["entry"])
+        if sg > 0:
+            return round(o["pr"], 4)
+        if sg == 0:
+            return 0.0
+        return -1.0
+
+    def _shadow_book(self, done, ts):
+        """Append settled shadow rows [(order, upnl)] to ledger (lock held)."""
+        lines = []
+        for o, upnl in done:
+            self._shadow_ledger.append((ts, o["play"], o["cid"], upnl, o["sd"]))
+            self._day_stats["shadow_n"] += 1
+            lines.append(json.dumps({
+                "t": round(ts, 1), "p": o["play"], "cid": o["cid"],
+                "u": upnl, "sd": o["sd"],
+            }) + "\n")
+        if lines:
+            try:
+                os.makedirs(self.runtime_dir, exist_ok=True)
+                with open(self.ledger_path, "a", encoding="utf-8") as f:
+                    f.writelines(lines)
+            except Exception:
+                pass
+
+    def observe_price(self, coin, ts, px):
+        """Feed one live index price sample (ts epoch sec) for `coin`.
+
+        Fills delayed-strike shadow entries whose entry_ts has arrived and
+        settles those whose exit_ts has arrived.  A sample that lands more
+        than SHADOW_MAX_LAG_SEC after its target is too stale to stand in
+        for that second (feed outage): the shadow trade is voided rather
+        than booked on a wrong price."""
+        try:
+            p = float(px)
+            t = float(ts)
+        except (TypeError, ValueError):
+            return 0
+        if not (math.isfinite(p) and p > 0 and math.isfinite(t)):
+            return 0
+        done = []
+        with self._lock:
+            still = []
+            for o in self._shadow_pending:
+                if o["coin"] != coin or "entry_ts" not in o:
+                    still.append(o)
+                    continue
+                if o["entry"] is None:
+                    if t < o["entry_ts"]:
+                        still.append(o)
+                        continue
+                    if t - o["entry_ts"] > SHADOW_MAX_LAG_SEC:
+                        self._shadow_voids += 1
+                        continue
+                    o["entry"] = p
+                if t < o["exit_ts"]:
+                    still.append(o)
+                    continue
+                if t - o["exit_ts"] > SHADOW_MAX_LAG_SEC:
+                    self._shadow_voids += 1
+                    continue
+                done.append((o, self._shadow_upnl(o, p)))
+            self._shadow_pending = still
+            if done:
+                self._shadow_book(done, t)
+        return len(done)
 
     def settle_shadow(self, coin, closed_idx, close_px, now_sec=None):
-        """Settle all pending shadow trades whose expiry bar has closed."""
+        """Bar-close hook: settle legacy shadow trades whose expiry bar has
+        closed, and feed the bar close (stamped at the bar end) to the
+        delayed-strike shadows as a fallback sample when the per-second
+        feed is quiet."""
         if close_px is None or close_px <= 0:
             return 0
         ts = float(now_sec if now_sec is not None else time.time())
-        settled = 0
+        done = []
         with self._lock:
             still = []
-            lines = []
             for o in self._shadow_pending:
-                if o["coin"] != coin or closed_idx < o["settle_idx"]:
+                if o["coin"] != coin or "entry_ts" in o \
+                        or closed_idx < o["settle_idx"]:
                     still.append(o)
                     continue
-                sg = o["dir"] * (float(close_px) - o["entry"])
-                if sg > 0:
-                    upnl = round(o["pr"], 4)
-                elif sg == 0:
-                    upnl = 0.0
-                else:
-                    upnl = -1.0
-                self._shadow_ledger.append((ts, o["play"], o["cid"], upnl, o["sd"]))
-                self._day_stats["shadow_n"] += 1
-                lines.append(json.dumps({
-                    "t": round(ts, 1), "p": o["play"], "cid": o["cid"],
-                    "u": upnl, "sd": o["sd"],
-                }) + "\n")
-                settled += 1
+                done.append((o, self._shadow_upnl(o, close_px)))
             self._shadow_pending = still
-            if lines:
-                try:
-                    os.makedirs(self.runtime_dir, exist_ok=True)
-                    with open(self.ledger_path, "a", encoding="utf-8") as f:
-                        f.writelines(lines)
-                except Exception:
-                    pass
-        return settled
+            if done:
+                self._shadow_book(done, ts)
+        return len(done) + self.observe_price(coin, ts, close_px)
 
     def on_live_order_placed(self, latency_ms=None, half_stake=False):
         with self._lock:
