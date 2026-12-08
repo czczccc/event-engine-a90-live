@@ -51,13 +51,14 @@ AIRBAG_RUNGS = [
 
 # Strategy parameters (validated OOS Jun-Dec 2026)
 INIT_BANKROLL_U = 5000.0
-ENTRY_DELAY_SEC = 2.0
+DECISION_DELAY_SEC = 1.0   # Snap 1: read live book & decide (anti-markup gate)
+FLIGHT_DELAY_SEC = 0.8     # Snap 2: order flight latency to matching engine (FOK verification!)
 TAU_MIN_SEC = 300.0
 TAU_MAX_SEC = 900.0
 P_MID_MIN = 0.35
 P_MID_MAX = 0.60
-MAX_MARKUP = 0.02        # mid - p_fair <= +2c
-MAX_SLIP_TICKS = 0.02    # walk real asks up to best_ask + 2c
+MAX_MARKUP = 0.02          # mid - p_fair <= +2c
+FOK_SLIP_CAP = 0.01        # FOK limit price = snap1 best_ask + 1c (reject if MM pulls/jumps >1c!)
 MAX_OPEN_ORDERS = 5
 LADDER_HOLD_DAYS = 3.0
 
@@ -248,7 +249,7 @@ class PolyPaperEngine:
         self.wallets = {
             "poly_taker": init_wallet("Polymarket Taker (5%曲线费)"),
             "gate_taker": init_wallet("Gate 事件合约 (7%曲线费)"),
-            "poly_maker": init_wallet("Polymarket Maker 参考 (0%费)"),
+            "poly_maker": init_wallet("Polymarket Maker 参考 (0%费·未扣逆向)"),
         }
         self.open_orders = []
         self.seen_signals = set()
@@ -268,6 +269,7 @@ class PolyPaperEngine:
             "skip_price_band": 0,
             "skip_mm_markup": 0,
             "skip_depth": 0,
+            "skip_fok_missed": 0,
             "skip_api_err": 0,
         }
 
@@ -387,8 +389,8 @@ class PolyPaperEngine:
         tier = int(rec.get("tier", 1))
         is_half = bool(rec.get("half_stake", False))
 
-        # Wait realistic +2.0s execution latency
-        time.sleep(ENTRY_DELAY_SEC)
+        # Snap 1: wait +1.0s realistic signal-to-book read latency
+        time.sleep(DECISION_DELAY_SEC)
         now_s = time.time()
         t0 = (int(now_s) // 900) * 900
         t1 = t0 + 900
@@ -441,13 +443,13 @@ class PolyPaperEngine:
         z = dir_sign * math.log(s_now / K) / (vol60 * math.sqrt(tau_eff_min))
         p_fair = min(0.995, max(0.005, norm_cdf(z)))
 
-        best_ask = asks[0][0]
-        best_bid = bids[0][0] if bids else max(0.01, best_ask - 0.01)
-        mid = 0.5 * (best_bid + best_ask) if (best_ask - best_bid) <= 0.05 else (best_ask - 0.005)
-        spread = best_ask - best_bid
-        markup = mid - p_fair
-        top3_asks = asks[:3]
-        top3_depth = round(sum(sz for _, sz in top3_asks), 1)
+        best_ask_1 = asks[0][0]
+        best_bid_1 = bids[0][0] if bids else max(0.01, best_ask_1 - 0.01)
+        mid_1 = 0.5 * (best_bid_1 + best_ask_1) if (best_ask_1 - best_bid_1) <= 0.05 else (best_ask_1 - 0.005)
+        spread_1 = best_ask_1 - best_bid_1
+        markup_1 = mid_1 - p_fair
+        top3_asks_1 = asks[:3]
+        top3_depth_1 = round(sum(sz for _, sz in top3_asks_1), 1)
 
         diag = {
             "slug": slug,
@@ -456,64 +458,102 @@ class PolyPaperEngine:
             "S_now": round(s_now, 2),
             "vol60": round(vol60, 6),
             "p_fair": round(p_fair, 4),
-            "best_bid": best_bid,
-            "best_ask": best_ask,
-            "mid": round(mid, 4),
-            "spread": round(spread, 4),
-            "markup": round(markup, 4),
-            "top3_asks": top3_asks,
-            "top3_depth": top3_depth,
+            "best_bid": best_bid_1,
+            "best_ask": best_ask_1,
+            "mid": round(mid_1, 4),
+            "spread": round(spread_1, 4),
+            "markup": round(markup_1, 4),
+            "top3_asks": top3_asks_1,
+            "top3_depth": top3_depth_1,
         }
 
-        # Gate 1: Near-ATM Price Band
-        if not (P_MID_MIN <= mid <= P_MID_MAX and best_ask <= P_MID_MAX + 0.02):
+        # Gate 1: Near-ATM Price Band (Snap 1 decision)
+        if not (P_MID_MIN <= mid_1 <= P_MID_MAX and best_ask_1 <= P_MID_MAX + 0.02):
             self._record_audit(rec, "SKIP", "price_out_of_band", diag)
             with self.lock:
                 self.stats["skip_price_band"] += 1
                 self._save_state()
             return
 
-        # Gate 2: Anti-Markup Gate (Refuse overpriced MM quotes!)
-        if markup > MAX_MARKUP:
+        # Gate 2: Anti-Markup Gate (Snap 1 decision)
+        if markup_1 > MAX_MARKUP:
             self._record_audit(rec, "SKIP", "mm_markup_too_high", diag)
             with self.lock:
                 self.stats["skip_mm_markup"] += 1
                 self._save_state()
             return
 
-        # Sizing from poly_taker's airbag rung (Equal-Payout: target shares = 2 * base_u)
+        # Determine target shares & FOK limit price from Snap 1
         with self.lock:
-            if slug in self.seen_rounds or len(self.open_orders) >= MAX_OPEN_ORDERS:
-                return
             rung = AIRBAG_RUNGS[int(self.wallets["poly_taker"]["eq_lvl"])]
             base_u = float(rung["stakes"][min(2, max(0, tier))])
             if is_half:
                 base_u = max(5.0, float(int(base_u) // 2))
             target_shares = max(6, int(round(2.0 * base_u)))
+        fok_limit_px = min(0.98, round((best_ask_1 + FOK_SLIP_CAP) * 100.0) / 100.0)
 
-            # Walk REAL orderbook asks within best_ask + 2c!
-            filled_sh, vwap_ask, lvls_used, avail_sh = walk_asks(asks, target_shares, best_ask + MAX_SLIP_TICKS)
-            if filled_sh < target_shares:
-                diag["target_shares"] = target_shares
-                diag["avail_within_2c"] = round(avail_sh, 1)
+        # Pre-check Snap 1 depth before sending FOK order
+        sh1, _, _, avail1 = walk_asks(asks, target_shares, fok_limit_px)
+        if sh1 < target_shares:
+            diag["target_shares"] = target_shares
+            diag["avail_snap1"] = round(avail1, 1)
+            self._record_audit(rec, "SKIP", "insufficient_depth", diag)
+            with self.lock:
                 self.stats["skip_depth"] += 1
                 self._save_state()
+            return
+
+        # Snap 2: simulate +0.8s order flight time to Polymarket matching engine!
+        # Fill strictly against the LIVE book at Snap 2 <= fok_limit_px (catches MM quote-pulling & flight slip!)
+        time.sleep(FLIGHT_DELAY_SEC)
+        fill_ts = time.time()
+        try:
+            bids_2, asks_2 = fetch_poly_book(tok)
+            if not asks_2:
+                raise RuntimeError("empty asks on snap2")
+        except Exception as e:
+            self._record_audit(rec, "SKIP", "api_error_snap2", {**diag, "error": str(e)[:120]})
+            with self.lock:
+                self.stats["skip_api_err"] += 1
+                self._save_state()
+            return
+
+        best_ask_2 = asks_2[0][0]
+        top3_depth_2 = round(sum(sz for _, sz in asks_2[:3]), 1)
+        filled_sh, vwap_ask, lvls_used, avail2 = walk_asks(asks_2, target_shares, fok_limit_px)
+        diag["best_ask_snap2"] = best_ask_2
+        diag["fok_limit_px"] = fok_limit_px
+        diag["top3_depth_snap2"] = top3_depth_2
+        diag["avail_snap2"] = round(avail2, 1)
+
+        with self.lock:
+            if slug in self.seen_rounds or len(self.open_orders) >= MAX_OPEN_ORDERS:
+                return
+            if filled_sh < target_shares:
+                # Realistic FOK rejection: MM pulled quotes or price jumped above fok_limit_px during flight!
+                self.stats["skip_fok_missed"] = int(self.stats.get("skip_fok_missed", 0)) + 1
+                self._save_state()
                 self._append_jsonl(self.audit_path, {
-                    "ts": round(now_s, 3),
-                    "ts_cst": datetime.fromtimestamp(now_s, CST).strftime("%Y-%m-%d %H:%M:%S"),
+                    "ts": round(fill_ts, 3),
+                    "ts_cst": datetime.fromtimestamp(fill_ts, CST).strftime("%Y-%m-%d %H:%M:%S"),
                     "signal_id": sid, "coin": coin, "play": play, "dir": dir_str, "tier": tier,
-                    "action": "SKIP", "reason": "insufficient_depth", **diag,
+                    "action": "SKIP", "reason": "flight_fok_missed", "target_shares": target_shares, **diag,
                 })
+                print(
+                    f"[poly-paper] FOK_MISSED {coin} {play} {slug} | snap1_ask={best_ask_1} limit={fok_limit_px} "
+                    f"snap2_ask={best_ask_2} avail2={avail2:.1f}/{target_shares}",
+                    flush=True,
+                )
                 return
 
-            # Exact costs across all 3 tracked wallets
+            # Exact costs across all 3 tracked wallets using Snap 2 real vwap_ask!
             poly_fee = 0.05 * filled_sh * vwap_ask * (1.0 - vwap_ask)
             poly_cost = filled_sh * vwap_ask + poly_fee
 
             gate_fee = math.ceil(0.07 * filled_sh * vwap_ask * (1.0 - vwap_ask) * 100.0) / 100.0
             gate_cost = filled_sh * vwap_ask + gate_fee
 
-            maker_cost = filled_sh * mid  # 0% fee reference
+            maker_cost = filled_sh * mid_1  # 0% fee theoretical reference
 
             if self.wallets["poly_taker"]["cash_u"] < poly_cost:
                 return
@@ -522,6 +562,7 @@ class PolyPaperEngine:
             self.wallets["gate_taker"]["cash_u"] = round(self.wallets["gate_taker"]["cash_u"] - gate_cost, 4)
             self.wallets["poly_maker"]["cash_u"] = round(self.wallets["poly_maker"]["cash_u"] - maker_cost, 4)
 
+            flight_slip_c = round((vwap_ask - best_ask_1) * 100.0, 2)
             order = {
                 "signal_id": sid,
                 "slug": slug,
@@ -532,20 +573,22 @@ class PolyPaperEngine:
                 "tier": tier,
                 "is_half": is_half,
                 "rung": rung["name"],
-                "open_ts": round(now_s, 2),
-                "open_cst": datetime.fromtimestamp(now_s, CST).strftime("%Y-%m-%d %H:%M:%S"),
+                "open_ts": round(fill_ts, 2),
+                "open_cst": datetime.fromtimestamp(fill_ts, CST).strftime("%Y-%m-%d %H:%M:%S"),
                 "t0": t0,
                 "t1": t1,
                 "tau": round(tau, 1),
                 "K": round(K, 2),
                 "S_now": round(s_now, 2),
                 "p_fair": round(p_fair, 4),
-                "best_bid": best_bid,
-                "best_ask": best_ask,
-                "mid": round(mid, 4),
-                "markup": round(markup, 4),
+                "best_bid": best_bid_1,
+                "best_ask": best_ask_1,
+                "best_ask_snap2": best_ask_2,
+                "mid": round(mid_1, 4),
+                "markup": round(markup_1, 4),
                 "vwap_ask": round(vwap_ask, 4),
-                "book_slip_c": round((vwap_ask - mid) * 100.0, 2),
+                "book_slip_c": round((vwap_ask - mid_1) * 100.0, 2),
+                "flight_slip_c": flight_slip_c,
                 "lvls_used": lvls_used,
                 "shares": int(filled_sh),
                 "poly_cost_u": round(poly_cost, 2),
@@ -553,24 +596,25 @@ class PolyPaperEngine:
                 "gate_cost_u": round(gate_cost, 2),
                 "gate_fee_u": round(gate_fee, 2),
                 "maker_cost_u": round(maker_cost, 2),
-                "top3_depth": top3_depth,
+                "top3_depth": top3_depth_2,
             }
             self.open_orders.append(order)
             self.seen_rounds.add(slug)
             self.stats["filled"] += 1
             self._save_state()
             self._append_jsonl(self.audit_path, {
-                "ts": round(now_s, 3),
+                "ts": round(fill_ts, 3),
                 "ts_cst": order["open_cst"],
                 "signal_id": sid, "coin": coin, "play": play, "dir": dir_str, "tier": tier,
-                "action": "FILL", "reason": "ok",
+                "action": "FILL", "reason": "ok_two_snap",
                 "shares": int(filled_sh), "vwap_ask": round(vwap_ask, 4),
+                "flight_slip_c": flight_slip_c,
                 "poly_cost_u": order["poly_cost_u"], "gate_cost_u": order["gate_cost_u"], **diag,
             })
             print(
-                f"[poly-paper] FILL {coin} {play} {dir_str} {slug} | sh={int(filled_sh)} "
-                f"vwap={vwap_ask:.4f} (mid={mid:.3f} fair={p_fair:.3f} mk={markup*100:+.1f}c) "
-                f"poly={poly_cost:.2f}U gate={gate_cost:.2f}U depth3={top3_depth}",
+                f"[poly-paper] FILL_2SNAP {coin} {play} {dir_str} {slug} | sh={int(filled_sh)} "
+                f"snap1={best_ask_1} snap2={best_ask_2} vwap={vwap_ask:.4f} (flight={flight_slip_c:+.2f}c, mk={markup_1*100:+.1f}c) "
+                f"poly={poly_cost:.2f}U gate={gate_cost:.2f}U depth2={top3_depth_2}",
                 flush=True,
             )
 
@@ -755,7 +799,7 @@ class PolyPaperEngine:
             "updated_cst": datetime.fromtimestamp(now_s, CST).strftime("%Y-%m-%d %H:%M:%S CST"),
             "started_cst": datetime.fromtimestamp(self.started_ts, CST).strftime("%Y-%m-%d %H:%M:%S CST"),
             "uptime_h": round((now_s - self.started_ts) / 3600.0, 2),
-            "rule": "A90 10m (剔除TF脉冲) -> 15m TWAP | P∈[0.35,0.60] | 防加价闸门 mid<=fair+2c | +2s真盘口吃单深度",
+            "rule": "A90 10m (剔除TF) -> 15m TWAP | P∈[0.35,0.60] | 防加价 mid<=fair+2c | 二次快照FOK验尸(+1.0s决策 +0.8s飞行限价撮合)",
             "wallets": wallets_view,
             "stats": stats_copy,
             "vol60": vol_copy,
@@ -853,11 +897,11 @@ async function refresh() {
 
     const st = d.stats;
     document.getElementById('stat-line').textContent =
-      `总信号=${st.signals_seen} | 成交=${st.filled} | 拦溢价=${st.skip_mm_markup} | 拦价带=${st.skip_price_band} | 拦深度=${st.skip_depth} | 拦TF=${st.skip_tf_pulse} | 拦周期=${st.skip_tau}`;
+      `总信号=${st.signals_seen} | 成交=${st.filled} | 飞行撤单拒单=${st.skip_fok_missed||0} | 拦溢价=${st.skip_mm_markup} | 拦价带=${st.skip_price_band} | 拦深度=${st.skip_depth} | 拦TF=${st.skip_tf_pulse} | 拦周期=${st.skip_tau}`;
     document.getElementById('audit-wrap').innerHTML = !d.recent_audits.length
       ? '<div class="empty">等待下一笔 A90 10m 信号触发实时盘口体检...</div>'
-      : `<table><thead><tr><th>时间</th><th>币种</th><th>策略</th><th>方向</th><th>结果</th><th>原因</th><th>卖一价</th><th>理论价</th><th>做市商加价</th><th>前三档深度</th><th>剩余秒</th></tr></thead><tbody>` +
-        d.recent_audits.map(a => `<tr><td>${a.ts_cst}</td><td>${a.coin||'-'}</td><td>${a.play||'-'}</td><td>${a.dir||'-'}</td><td><span class="${a.action==='FILL'?'b-fill':'b-skip'}">${a.action}</span></td><td>${a.reason}</td><td>${a.best_ask!=null?a.best_ask:'-'}</td><td>${a.p_fair!=null?a.p_fair:'-'}</td><td>${a.markup!=null?(a.markup*100).toFixed(2)+'¢':'-'}</td><td>${a.top3_depth!=null?a.top3_depth+'张':'-'}</td><td>${a.tau!=null?a.tau+'s':'-'}</td></tr>`).join('') + '</tbody></table>';
+      : `<table><thead><tr><th>时间</th><th>币种</th><th>策略</th><th>方向</th><th>结果</th><th>原因</th><th>决策卖一</th><th>飞行后卖一</th><th>理论价</th><th>做市商加价</th><th>深度</th><th>剩余秒</th></tr></thead><tbody>` +
+        d.recent_audits.map(a => `<tr><td>${a.ts_cst}</td><td>${a.coin||'-'}</td><td>${a.play||'-'}</td><td>${a.dir||'-'}</td><td><span class="${a.action==='FILL'?'b-fill':'b-skip'}">${a.action}</span></td><td>${a.reason}</td><td>${a.best_ask!=null?a.best_ask:'-'}</td><td>${a.best_ask_snap2!=null?a.best_ask_snap2:'-'}</td><td>${a.p_fair!=null?a.p_fair:'-'}</td><td>${a.markup!=null?(a.markup*100).toFixed(2)+'¢':'-'}</td><td>${a.top3_depth!=null?a.top3_depth+'张':'-'}</td><td>${a.tau!=null?a.tau+'s':'-'}</td></tr>`).join('') + '</tbody></table>';
   } catch (e) {
     document.getElementById('meta').textContent = '刷新失败: ' + e;
   }
