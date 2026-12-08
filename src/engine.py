@@ -1272,6 +1272,8 @@ class Engine:
         self._fast_minute_sent = {}
         self._bal_cache = {"bal": None, "ts": 0.0}
         self._bal_lock = threading.Lock()
+        self._last_live_order_event_ts = 0.0
+        self._live_eq_guard_sec = 4.0
         self._paper_cfg = _load_paper_sim_cfg()
         self._paper_lock = threading.RLock()
         self._paper_fill_q = deque()
@@ -1547,6 +1549,8 @@ class Engine:
                                 outside the engine), re-baseline.
         TOKEN_EXPIRED / HALT stops are untouched: those are send-
         channel failures, not reconciliation outcomes."""
+        if not self.armed():
+            return
         flows = self.recon.get("flows", [])
         pend = self.recon.get("pending", [])
         stamps = [f["ts"] for f in flows] + [p["ts"] for p in pend]
@@ -4532,6 +4536,7 @@ class Engine:
         last = ser["last"]
         start = ser["start"]
         done = []
+        settled_live = []
         for order in self.pending:
             if order["coin"] != cs.coin or "d_esec" not in order:
                 continue
@@ -4590,12 +4595,26 @@ class Engine:
                 self.day["realized_dry"] += pnl
             self._v5_tally("settle", order, pnl)
             done.append(order["key"])
+            if order["mode"] == "live":
+                settled_live.append((result, pnl))
             log(f"{order['coin']} v5_D30: SETTLE[{order['mode']}] "
                 f"{result} pnl={pnl:+.1f}U strike={a:.4f} settle={b:.4f}")
         if done:
             ds = set(done)
             self.pending = [p for p in self.pending
                             if p["key"] not in ds]
+        if settled_live:
+            self._last_live_order_event_ts = time.time()
+            for _res, _pnl in settled_live:
+                self.check_daily_loss_halt()
+                if getattr(self, "dyn", None) is not None:
+                    _eq_now = self._live_equity_u()
+                    self.dyn.on_live_settle(
+                        _res, _pnl, equity_u=_eq_now,
+                        journal_fn=self.journal, log_fn=log)
+                    if _eq_now is not None:
+                        self.dyn.update_equity_ladder(
+                            _eq_now, journal_fn=self.journal, log_fn=log)
 
 
     # ================= v5.1: up-side mirror governor (U) =================
@@ -4881,6 +4900,7 @@ class Engine:
         last = ser["last"]
         start = ser["start"]
         done = []
+        settled_live = []
         for order in self.pending:
             if order["coin"] != cs.coin or "u_esec" not in order:
                 continue
@@ -4934,12 +4954,26 @@ class Engine:
                 self.day["realized_dry"] += pnl
             self._v5_tally("settle", order, pnl)
             done.append(order["key"])
+            if order["mode"] == "live":
+                settled_live.append((result, pnl))
             log(f"{order['coin']} v5_U30: SETTLE[{order['mode']}] "
                 f"{result} pnl={pnl:+.1f}U strike={a:.4f} settle={b:.4f}")
         if done:
             ds = set(done)
             self.pending = [p for p in self.pending
                             if p["key"] not in ds]
+        if settled_live:
+            self._last_live_order_event_ts = time.time()
+            for _res, _pnl in settled_live:
+                self.check_daily_loss_halt()
+                if getattr(self, "dyn", None) is not None:
+                    _eq_now = self._live_equity_u()
+                    self.dyn.on_live_settle(
+                        _res, _pnl, equity_u=_eq_now,
+                        journal_fn=self.journal, log_fn=log)
+                    if _eq_now is not None:
+                        self.dyn.update_equity_ladder(
+                            _eq_now, journal_fn=self.journal, log_fn=log)
 
     # ---------- per-Beijing-day tallies / three-way counters file ----------
     def _v5_tally(self, kind, obj, pnl):
@@ -6584,6 +6618,7 @@ class Engine:
             {"key": key, "kind": "stake", "amount": -float(_stake),
              "ts": time.time()})  # stake leaves the wallet at placement
         self.pending.append(order)
+        self._last_live_order_event_ts = time.time()
         log(f"{coin} {play}: ORDER_SENT bar={trig_idx} strike={order['strike']} "
             f"src={order['strike_src']}")
         if arb_row is not None:
@@ -7097,6 +7132,7 @@ class Engine:
         self._v5_settle_d(cs)
         self._v51_settle_u(cs)
         still = []
+        settled_live = []
         for order in self.pending:
             if order["coin"] != cs.coin:
                 continue
@@ -7168,17 +7204,21 @@ class Engine:
                 f"{result} pnl={pnl:+.1f}U strike={order['strike']:.4f} "
                 f"settle={settle_c:.4f}")
             if order["mode"] == "live":
+                settled_live.append((result, pnl))
+        others = [p for p in self.pending if p["coin"] != cs.coin]
+        self.pending = others + still
+        if settled_live:
+            self._last_live_order_event_ts = time.time()
+            for _res, _pnl in settled_live:
                 self.check_daily_loss_halt()
                 if getattr(self, "dyn", None) is not None:
                     _eq_now = self._live_equity_u()
                     self.dyn.on_live_settle(
-                        result, pnl, equity_u=_eq_now,
+                        _res, _pnl, equity_u=_eq_now,
                         journal_fn=self.journal, log_fn=log)
                     if _eq_now is not None:
                         self.dyn.update_equity_ladder(
                             _eq_now, journal_fn=self.journal, log_fn=log)
-        others = [p for p in self.pending if p["coin"] != cs.coin]
-        self.pending = others + still
 
     # ---------- ingest ----------
     def _ingest(self, cs, open_ms, ohlc, write_csv, count_gaps):
@@ -7464,7 +7504,7 @@ class Engine:
                         del cs.qv[k]
                     for k in [k for k in cs.tbq if k < cut]:
                         del cs.tbq[k]
-        if not self.recon.get("pending") and not self.recon.get("flows"):
+        if self.armed() and not self.recon.get("pending") and not self.recon.get("flows"):
             self.recon_snapshot("startup")
         if self._60m_disabled():
             log("DISABLE_60M marker present at startup: 60m cells "
@@ -7912,7 +7952,16 @@ class Engine:
         with self._bal_lock:
             bal = self._bal_cache.get("bal")
             ts = self._bal_cache.get("ts", 0.0)
-        if bal is None or (time.time() - ts) > 30.0:
+        now = time.time()
+        if bal is None or (now - ts) > 30.0:
+            return None
+        # Guard against stale _bal_cache right after a live place/settle:
+        # require a fresh balance poll at least _live_eq_guard_sec after the
+        # most recent live order event so pct_airbag never sees a transient
+        # fake dip while Binance payout / _bal_cache_loop catches up.
+        guard_sec = float(getattr(self, "_live_eq_guard_sec", 4.0))
+        last_ev = float(getattr(self, "_last_live_order_event_ts", 0.0))
+        if last_ev > 0.0 and ts < last_ev + guard_sec:
             return None
         in_flight = sum(
             stake_for_order(o) for o in self.pending
@@ -7925,9 +7974,14 @@ class Engine:
         block 200-400ms on a pre-send balance read."""
         while True:
             try:
+                _need_bal = (
+                    _load_fast_cfg()[0]
+                    or (getattr(self, "dyn", None) is not None
+                        and self.dyn.wants_minute_equity())
+                )
                 if (self.armed()
                         and os.path.exists(API_JSON_PATH)
-                        and _load_fast_cfg()[0]):
+                        and _need_bal):
                     bal = futures_usdt_wallet_balance()
                     with self._bal_lock:
                         self._bal_cache["bal"] = bal
