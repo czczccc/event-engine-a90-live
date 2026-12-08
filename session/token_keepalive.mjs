@@ -159,15 +159,14 @@ export async function runKeepaliveTick(
       creds = await extractCredentials(cdp, observedLiveCsrf);
     }
     if (!creds.p20t || !creds.csrftoken) {
-      writeStatus({
-        status: "session_dead",
+      return {
+        alive: false,
+        transient: true,
         reason: "missing_p20t_or_csrf",
         url: postUrl,
         hasP20t: Boolean(creds.p20t),
         hasCsrf: Boolean(creds.csrftoken),
-      });
-      markTokenExpired("keepalive_missing_cookie");
-      return { alive: false, reason: "missing_p20t_or_csrf", url: postUrl };
+      };
     }
 
     // Read-only live bapi verification guarantees token.json is ALWAYS HTTP-200 authenticated!
@@ -180,13 +179,21 @@ export async function runKeepaliveTick(
           url: postUrl,
         });
         markTokenExpired(`keepalive_bapi_${liveCheck.status}`);
-        return { alive: false, reason: `bapi_auth_failed_${liveCheck.status}`, url: postUrl };
+        return { alive: false, transient: false, reason: `bapi_auth_failed_${liveCheck.status}`, url: postUrl };
       }
       // Transient network hiccup: keep running without overwriting token.json
       throw new Error(`live verify transient error: ${liveCheck.reason}`);
     }
 
     const wr = writeTokenAtomic(creds, tokenPath);
+    if (fs.existsSync(TOKEN_EXPIRED_PATH)) {
+      try {
+        fs.unlinkSync(TOKEN_EXPIRED_PATH);
+        log("Cleared stale control/TOKEN_EXPIRED after HTTP-200 live verification.");
+      } catch (e) {
+        log(`WARN: failed to clear TOKEN_EXPIRED: ${e.message}`);
+      }
+    }
     writeStatus({
       status: "alive",
       url: postUrl,
@@ -205,6 +212,7 @@ async function main() {
   const once = process.argv.includes("--once");
   let idx = 0;
   let deadNotified = false;
+  let consecutiveMisses = 0;
 
   log(
     `Started (cdp=${DEFAULT_CDP_HOST}:${DEFAULT_CDP_PORT}, interval=${BASE_INTERVAL_SEC}s +/- ${JITTER_SEC}s, once=${once})`
@@ -224,6 +232,7 @@ async function main() {
           if (creds.p20t && creds.csrftoken && !isLoginRedirectUrl(curUrl)) {
             log("Human re-login detected! Resuming keepalive.");
             deadNotified = false;
+            consecutiveMisses = 0;
           } else {
             if (once) process.exit(2);
             await sleep(60_000);
@@ -236,6 +245,26 @@ async function main() {
 
       const res = await runKeepaliveTick(idx++);
       if (!res.alive) {
+        if (res.transient && !once) {
+          consecutiveMisses += 1;
+          if (consecutiveMisses < 2) {
+            log(
+              `WARN: transient ${res.reason} (miss ${consecutiveMisses}/2, url=${res.url}); retrying in 15s before marking expired`
+            );
+            await sleep(15_000);
+            continue;
+          }
+          writeStatus({
+            status: "session_dead",
+            reason: res.reason,
+            url: res.url,
+            hasP20t: res.hasP20t,
+            hasCsrf: res.hasCsrf,
+          });
+          markTokenExpired("keepalive_missing_cookie");
+        } else if (res.transient && once) {
+          markTokenExpired("keepalive_missing_cookie");
+        }
         log(
           `SESSION DEAD (${res.reason}, url=${res.url}) -> wrote control/TOKEN_EXPIRED & paused navigation. Waiting for manual QR re-login.`
         );
@@ -245,6 +274,7 @@ async function main() {
         }
         if (once) process.exit(2);
       } else {
+        consecutiveMisses = 0;
         log(
           `ALIVE url=${res.url} tokenChanged=${res.changed} csrfSource=${res.csrfSource} exp=${
             res.expirationTimestamp ? new Date(res.expirationTimestamp * 1000).toISOString() : "session"
