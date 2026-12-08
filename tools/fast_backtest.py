@@ -920,6 +920,9 @@ def replay_closed_loop(
     pct_airbag_sample_sec=300.0,
     pct_airbag_min_u=5,
     pct_airbag_max_u=250,
+    # Optional: per-ladder-rung top_pct (len == len(equity_ladder_rungs)); the
+    # 7-rung ladder then picks WHICH percentage set is active, pct_airbag sizes it.
+    pct_airbag_ladder_map=None,
 ):
     """Strictly causal 3-layer closed-loop replay (Fast + Medium Shadow Ledger + Slow Rebalance)."""
     t0 = time.time()
@@ -1199,7 +1202,11 @@ def replay_closed_loop(
                 continue
             if pct_on:
                 _update_pct(cash + sum(x[2] for x in pending_live), fs)
-                active_stakes = pct_airbag_stakes(pct_st["anchor_eq"], *_pct_args)
+                if pct_airbag_ladder_map and eq_lvl is not None:
+                    _top = float(pct_airbag_ladder_map[eq_lvl])
+                    active_stakes = pct_airbag_stakes(pct_st["anchor_eq"], _top, *_pct_args[1:])
+                else:
+                    active_stakes = pct_airbag_stakes(pct_st["anchor_eq"], *_pct_args)
             elif equity_ladder_rungs and eq_lvl is not None:
                 active_stakes = equity_ladder_rungs[eq_lvl]["stakes_u"]
             else:
@@ -1308,6 +1315,14 @@ def cmd_run(args):
         ladder_hold = 5.0
         if args.pct_airbag is not None and not (0.0 < args.pct_airbag <= 1.0):
             raise ValueError("--pct-airbag must be in (0, 1.0] percent (Kelly red line)")
+        pct_map = None
+        if args.pct_ladder_map:
+            pct_map = [float(x) for x in args.pct_ladder_map.split(",")]
+            if not all(0.0 < x <= 1.0 for x in pct_map):
+                raise ValueError("--pct-ladder-map values must be in (0, 1.0]")
+            if args.pct_airbag is None:
+                args.pct_airbag = pct_map[0]
+            args.equity_ladder = True
         if args.equity_ladder:
             sys.path.insert(0, str(LIVE_ROOT / "src"))
             from dynamic_loop import DEFAULT_EQUITY_LADDER  # noqa: E402
@@ -1328,6 +1343,7 @@ def cmd_run(args):
             equity_ladder_hold_days=ladder_hold,
             pct_airbag_top_pct=args.pct_airbag,
             pct_airbag_hold_days=args.pct_hold_days,
+            pct_airbag_ladder_map=pct_map,
         )
         _ltag = f" | ladder={res['end_ladder_rung']}({res['ladder_shifts']} shifts)" if args.equity_ladder else ""
         if res.get("pct_airbag"):
@@ -1414,6 +1430,9 @@ def main():
                         "(tiers 0.2/0.4/1.0 x, clamp 5..250U; 0 < TOP_PCT <= 1.0). Overrides --equity-ladder")
     r.add_argument("--pct-hold-days", type=float, default=3.0,
                    help="pct_airbag slow-up window: rolling N-day minimum equity (default 3)")
+    r.add_argument("--pct-ladder-map", default=None,
+                   help="Comma list of top_pct per 7-rung ladder level, e.g. 0.5,0.5,0.5,0.8,0.8,1.0,1.0 "
+                        "(ladder picks the percentage set; implies --equity-ladder)")
     r.add_argument("--by-cell", action="store_true")
     r.set_defaults(func=cmd_run)
 
