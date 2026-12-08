@@ -182,7 +182,7 @@ def build_snapshot():
     return {
         "updated_cst": datetime.fromtimestamp(now, CST).strftime("%Y-%m-%d %H:%M:%S CST"),
         "service": _service_active("event-engine-a90-paper.service"),
-        "mode": "PAPER_SIM (4000U 延迟2s高仿真模拟盘)",
+        "mode": "A90_LIVE_LOOP (4000U 2s延迟闭环)",
         "paper_cfg": cfg.get("paper_sim") or {},
         "wallet": {
             "initial_u": init_u,
@@ -230,7 +230,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>66 东京模拟盘 · A90 4000U 安全气囊看板</title>
+<title>东京节点 · A90 动态闭环看板</title>
 <style>
   :root {
     --bg: #0b0f17; --card: #131a27; --muted: #1b2436; --border: #243047;
@@ -277,9 +277,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="wrap">
   <div class="header">
     <div class="title">
-      <span>66 东京模拟盘 · A90 动态闭环</span>
+      <span>东京节点 · A90 动态闭环</span>
       <span id="svc-pill" class="pill">检查中...</span>
-      <span class="pill tag">2.0s 真实延迟锁价 · 仅模拟</span>
+      <span class="pill tag">2.0s 真实延迟锁价</span>
     </div>
     <div class="meta" id="updated">加载中...</div>
   </div>
@@ -330,7 +330,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <div class="card section">
     <div class="sec-title">
-      <span>当前在途模拟订单（上限 5 笔）</span>
+      <span>当前在途订单（上限 5 笔）</span>
       <span id="open-meta" class="meta">0 笔</span>
     </div>
     <div id="open-wrap"></div>
@@ -358,7 +358,7 @@ function fmtU(v) { return (v >= 0 ? '+' : '') + Number(v).toFixed(2) + ' U'; }
 function renderChart(pts) {
   const svg = document.getElementById('chart');
   if (!pts || pts.length < 2) {
-    svg.innerHTML = '<text x="500" y="95" fill="#8ea0bc" font-size="14" text-anchor="middle">等待首笔模拟单结算后绘制曲线...</text>';
+    svg.innerHTML = '<text x="500" y="95" fill="#8ea0bc" font-size="14" text-anchor="middle">等待首笔订单结算后绘制曲线...</text>';
     return;
   }
   const ys = pts.map(p => p.eq);
@@ -432,7 +432,7 @@ async function refresh() {
 
     document.getElementById('open-meta').textContent = d.open_orders.length + ' 笔在途';
     if (!d.open_orders.length) {
-      document.getElementById('open-wrap').innerHTML = '<div class="empty">当前无在途模拟订单，等待信号触发...</div>';
+      document.getElementById('open-wrap').innerHTML = '<div class="empty">当前无在途订单，等待信号触发...</div>';
     } else {
       document.getElementById('open-wrap').innerHTML = `<table>
         <thead><tr><th>币种</th><th>策略</th><th>周期</th><th>方向</th><th>注额</th><th>锁价基准</th><th>2s偏移</th><th>到期倒计时</th></tr></thead>
@@ -448,7 +448,7 @@ async function refresh() {
 
     document.getElementById('trade-meta').textContent = `显示最近 ${d.recent_trades.length} 笔`;
     if (!d.recent_trades.length) {
-      document.getElementById('trades-wrap').innerHTML = '<div class="empty">暂无已结算模拟单，首笔信号触发并到期后将自动显示。</div>';
+      document.getElementById('trades-wrap').innerHTML = '<div class="empty">暂无已结算订单，首笔信号触发并到期后将自动显示。</div>';
     } else {
       document.getElementById('trades-wrap').innerHTML = `<table>
         <thead><tr><th>时间 (CST)</th><th>币种</th><th>策略</th><th>周期</th><th>方向</th><th>注额</th><th>锁价 → 结算</th><th>2s偏移</th><th>结果</th><th>盈亏</th><th>净值</th></tr></thead>
