@@ -139,6 +139,40 @@ def build_snapshot():
     if up_since is not None and hold_days > 0:
         hold_progress_pct = round(min(100.0, max(0.0, (now - float(up_since)) / (hold_days * 86400.0) * 100.0)), 1)
 
+    # Hysteresis percentage airbag (pct_airbag) status; takes precedence over
+    # the 7-rung ladder in the engine when enabled.
+    pct = None
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from dynamic_loop import _parse_pct_airbag, pct_airbag_stakes, pct_airbag_window_min
+        dl_blk = cfg.get("dynamic_loop") or {}
+        pa = _parse_pct_airbag(dl_blk.get("pct_airbag"))
+        if pa.get("enabled") and dl_blk.get("enabled", True):
+            pst = dyn.get("pct_airbag") or {}
+            anchor = pst.get("anchor_eq")
+            hold_sec = float(pa["up_hold_days"]) * 86400.0
+            wmin = pct_airbag_window_min(pst, now, hold_sec)
+            started = pst.get("started_ts")
+            observed_days = ((now - float(started)) / 86400.0) if started is not None else 0.0
+            pct = {
+                "top_pct": pa["top_pct"],
+                "tier_pcts": [round(pa["top_pct"] * r, 3) for r in pa["tier_ratios"]],
+                "anchor_eq": None if anchor is None else round(float(anchor), 2),
+                "stakes_u": pct_airbag_stakes(anchor, pa["top_pct"], pa["tier_ratios"],
+                                              pa["min_stake_u"], pa["max_stake_u"]),
+                "half_stakes_u": [max(5, int(x) // 2) for x in pct_airbag_stakes(
+                    anchor, pa["top_pct"], pa["tier_ratios"], pa["min_stake_u"], pa["max_stake_u"])],
+                "window_min_eq": None if wmin is None else round(wmin, 2),
+                "up_hold_days": pa["up_hold_days"],
+                "hold_progress_pct": round(min(100.0, max(0.0, observed_days / pa["up_hold_days"] * 100.0)), 1)
+                if pa["up_hold_days"] > 0 else 100.0,
+                "will_raise": bool(wmin is not None and anchor is not None and wmin > float(anchor)
+                                   and observed_days >= pa["up_hold_days"]),
+                "min_stake_u": pa["min_stake_u"], "max_stake_u": pa["max_stake_u"],
+            }
+    except Exception:
+        pct = None
+
     # Equity curve points from settled trades
     curve = [{"t": wallet.get("started_at", "")[:16], "eq": init_u}]
     for s in settles[-200:]:
@@ -210,6 +244,7 @@ def build_snapshot():
             "rungs": rungs,
             "hold_progress_pct": hold_progress_pct,
             "recent_shifts": shifts[-10:],
+            "pct": pct,
         },
         "dynamic_loop": {
             "vol_half_T": dyn.get("vol_half_T"),
@@ -415,8 +450,32 @@ async function refresh() {
     const vs = dl.vol_stop_T ? (dl.vol_stop_T * 10000).toFixed(2) + 'bp' : '-';
     document.getElementById('dyn-meta').textContent =
       `半仓线 ${vh} · 停单线 ${vs} · 自动软停 ${dl.soft_disabled.length} 个策略` +
-      (ab.hold_progress_pct !== null ? ` · 升档站稳进度 ${ab.hold_progress_pct}%` : '');
+      (!ab.pct && ab.hold_progress_pct !== null ? ` · 升档站稳进度 ${ab.hold_progress_pct}%` : '');
 
+    if (ab.pct) {
+      const p = ab.pct;
+      const f1 = v => (v === null || v === undefined) ? '-' : Number(v).toFixed(1);
+      document.getElementById('ladder-title').textContent =
+        `百分比安全气囊（最高档 ${p.top_pct}% · 往下秒降 · 近 ${p.up_hold_days} 天最低净值站稳才上调）`;
+      const names = ['0 级', '1 级', '2 级'];
+      document.getElementById('rungs').innerHTML = `
+        <div class="rung active">
+          <div class="rname">基准净值</div>
+          <div class="rstake">${f1(p.anchor_eq)} U</div>
+          <div class="s">近 ${p.up_hold_days} 天最低 ${f1(p.window_min_eq)} U${p.will_raise ? ' · 待上调' : ''}</div>
+        </div>
+        ${p.stakes_u.map((v, i) => `
+        <div class="rung">
+          <div class="rname">${names[i]}（${p.tier_pcts[i]}%）</div>
+          <div class="rstake">${v} U</div>
+          <div class="s">高波半仓 ${p.half_stakes_u[i]} U · 限 ${p.min_stake_u}~${p.max_stake_u} U</div>
+        </div>`).join('')}
+        <div class="rung">
+          <div class="rname">观察期进度</div>
+          <div class="rstake">${p.hold_progress_pct}%</div>
+          <div class="s">满 ${p.up_hold_days} 天后才允许上调基准</div>
+        </div>`;
+    } else {
     document.getElementById('ladder-title').textContent =
       `安全气囊 ${(ab.rungs || []).length} 档动态下注阶梯（往下秒降保命 · 往上站稳 ${ab.up_hold_days} 天升档）`;
     document.getElementById('rungs').innerHTML = (ab.rungs || []).map((rg, i) => `
@@ -426,6 +485,7 @@ async function refresh() {
         <div class="s">${rg.up_u ? '升 ≥' + rg.up_u + 'U' : '保底档'} ${rg.down_u ? '· 降 <' + rg.down_u + 'U' : ''}</div>
       </div>
     `).join('');
+    }
 
     renderChart(d.curve);
     document.getElementById('curve-meta').textContent = `点数 ${d.curve.length} · 峰值 ${w.peak_eq_u.toFixed(1)}U`;

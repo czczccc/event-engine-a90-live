@@ -66,7 +66,133 @@ DEFAULT_CFG = {
     "soft_disable_ev_pct": -3.0,
     "revive_ev_pct": 0.5,
     "equity_ladder": DEFAULT_EQUITY_LADDER,
+    "pct_airbag": None,  # filled by DEFAULT_PCT_AIRBAG below
 }
+
+# Hysteresis percentage airbag (pct_airbag):
+#   anchor_eq drops to equity immediately (fast down); it is raised only to the
+#   rolling `up_hold_days` minimum equity once that minimum is above the anchor
+#   (slow up).  Stakes = anchor_eq * top_pct% * tier_ratios, rounded half-up and
+#   clamped to [min_stake_u, max_stake_u].  `top_pct` is a PERCENT (0.8 = 0.8%)
+#   and is hard-limited to (0, PCT_AIRBAG_MAX_TOP_PCT]; anything else fails closed.
+PCT_AIRBAG_MAX_TOP_PCT = 1.0
+DEFAULT_PCT_AIRBAG = {
+    "enabled": False,
+    "top_pct": 0.8,
+    "tier_ratios": [0.2, 0.4, 1.0],
+    "up_hold_days": 3.0,
+    "min_stake_u": 5,
+    "max_stake_u": 250,
+    "sample_sec": 300.0,
+}
+DEFAULT_CFG["pct_airbag"] = DEFAULT_PCT_AIRBAG
+
+
+def _parse_pct_airbag(raw_blk):
+    """Validate pct_airbag config; any bad value fails closed to disabled."""
+    base = dict(DEFAULT_PCT_AIRBAG, tier_ratios=list(DEFAULT_PCT_AIRBAG["tier_ratios"]))
+    off = dict(base, enabled=False)
+    if not isinstance(raw_blk, dict):
+        return off
+    try:
+        out = dict(base)
+        out["enabled"] = bool(raw_blk.get("enabled", False))
+        out["top_pct"] = float(raw_blk.get("top_pct", base["top_pct"]))
+        out["up_hold_days"] = float(raw_blk.get("up_hold_days", base["up_hold_days"]))
+        out["min_stake_u"] = int(raw_blk.get("min_stake_u", base["min_stake_u"]))
+        out["max_stake_u"] = int(raw_blk.get("max_stake_u", base["max_stake_u"]))
+        out["sample_sec"] = float(raw_blk.get("sample_sec", base["sample_sec"]))
+        tr = raw_blk.get("tier_ratios", base["tier_ratios"])
+        if not isinstance(tr, list) or len(tr) != 3:
+            return off
+        out["tier_ratios"] = [float(x) for x in tr]
+    except (TypeError, ValueError):
+        return off
+    if not (math.isfinite(out["top_pct"]) and 0.0 < out["top_pct"] <= PCT_AIRBAG_MAX_TOP_PCT):
+        return off
+    if not all(math.isfinite(r) and 0.0 < r <= 1.0 for r in out["tier_ratios"]):
+        return off
+    if not (5 <= out["min_stake_u"] <= out["max_stake_u"] <= 250):
+        return off
+    if not (math.isfinite(out["up_hold_days"]) and out["up_hold_days"] >= 0.0):
+        return off
+    if not (math.isfinite(out["sample_sec"]) and out["sample_sec"] >= 0.0):
+        return off
+    return out
+
+
+def pct_airbag_stakes(anchor_eq, top_pct, tier_ratios=(0.2, 0.4, 1.0), min_u=5, max_u=250):
+    """[tier0, tier1, tier2] stakes in whole U for a given anchor equity.
+    Unknown/invalid anchor -> all tiers at min_u (fail small)."""
+    try:
+        a = float(anchor_eq)
+    except (TypeError, ValueError):
+        return [int(min_u)] * len(tier_ratios)
+    if not math.isfinite(a) or a <= 0:
+        return [int(min_u)] * len(tier_ratios)
+    out = []
+    for r in tier_ratios:
+        raw = a * float(top_pct) / 100.0 * float(r)
+        s = int(math.floor(raw + 0.5))  # round half up
+        out.append(int(max(int(min_u), min(int(max_u), s))))
+    return out
+
+
+def pct_airbag_new_state():
+    return {"anchor_eq": None, "minq": [], "started_ts": None}
+
+
+def pct_airbag_step(st, equity_u, ts, hold_sec, sample_sec=300.0):
+    """Advance one pct_airbag state dict in place.
+
+    st: {"anchor_eq", "minq", "started_ts"}; minq is a monotonic deque of
+        [bucket_end_ts, equity] holding the sliding-window minimum.
+    Returns (event, minq_changed) where event is "init" / "down" / "up" / None.
+    Equity samples are bucketed to `sample_sec`; a bucket expires only when its
+    END is older than the window, so the window is never shorter than hold_sec
+    (raises can only be later, never earlier)."""
+    eq = float(equity_u)
+    ts = float(ts)
+    q = st.setdefault("minq", [])
+    if st.get("anchor_eq") is None or not math.isfinite(float(st["anchor_eq"])):
+        st["anchor_eq"] = eq
+        st["started_ts"] = ts
+        st["minq"] = [[ts, eq]]
+        return "init", True
+    if st.get("started_ts") is None:
+        st["started_ts"] = ts
+
+    changed = False
+    b = (math.floor(ts / sample_sec) + 1) * sample_sec if sample_sec > 0 else ts
+    if not (q and q[-1][1] <= eq and q[-1][0] >= b):
+        while q and q[-1][1] >= eq:
+            q.pop()
+        q.append([b, eq])
+        changed = True
+    cut = ts - hold_sec
+    while len(q) > 1 and q[0][0] <= cut:
+        q.pop(0)
+        changed = True
+    min_win = q[0][1]
+
+    anchor = float(st["anchor_eq"])
+    if eq < anchor:
+        st["anchor_eq"] = eq
+        return "down", changed
+    if (ts - float(st["started_ts"])) >= hold_sec and min_win > anchor:
+        st["anchor_eq"] = min_win
+        return "up", changed
+    return None, changed
+
+
+def pct_airbag_window_min(st, ts, hold_sec):
+    """Current rolling-window minimum equity (None when no samples)."""
+    q = st.get("minq") or []
+    cut = float(ts) - float(hold_sec)
+    for t, v in q:
+        if t > cut:
+            return float(v)
+    return float(q[-1][1]) if q else None
 
 
 def _parse_equity_ladder(raw_blk):
@@ -160,7 +286,11 @@ class DynamicLoopManager:
             "equity_ladder_last_eq": None,
             "equity_ladder_updated_ts": 0.0,
             "equity_ladder_up_since_ts": None,
+            "pct_airbag": pct_airbag_new_state(),
+            "pct_airbag_last_eq": None,
+            "pct_airbag_updated_ts": 0.0,
         }
+        self._pct_last_save_ts = 0.0
         self._soft_disabled_set = set()
         # In-memory rolling stores (loaded from runtime/*.jsonl on boot)
         self._vol_hist = []          # list of (ts_sec, vol60)
@@ -202,6 +332,9 @@ class DynamicLoopManager:
                     if k == "equity_ladder":
                         cfg["equity_ladder"] = _parse_equity_ladder(blk.get("equity_ladder"))
                         continue
+                    if k == "pct_airbag":
+                        cfg["pct_airbag"] = _parse_pct_airbag(blk.get("pct_airbag"))
+                        continue
                     if k in blk and blk[k] is not None:
                         if isinstance(dv, bool):
                             cfg[k] = bool(blk[k])
@@ -211,6 +344,7 @@ class DynamicLoopManager:
                             cfg[k] = float(blk[k])
             else:
                 cfg["equity_ladder"] = _parse_equity_ladder(None)
+                cfg["pct_airbag"] = _parse_pct_airbag(None)
             self._cfg_cache["key"] = key
             self._cfg_cache["cfg"] = cfg
         except Exception:
@@ -229,6 +363,9 @@ class DynamicLoopManager:
                 d = json.load(f)
             if isinstance(d, dict):
                 self._state.update(d)
+                pa = self._state.get("pct_airbag")
+                if not (isinstance(pa, dict) and isinstance(pa.get("minq", []), list)):
+                    self._state["pct_airbag"] = pct_airbag_new_state()
                 self._soft_disabled_set = set(self._state.get("soft_disabled") or [])
         except Exception:
             pass
@@ -331,6 +468,118 @@ class DynamicLoopManager:
         day = _utc_day(now_sec)
         return self._state.get("daily_halted_day") == day
 
+    # ---------- Hysteresis percentage airbag (pct_airbag) ----------
+    def pct_airbag_cfg(self):
+        """Validated pct_airbag config when active, else None."""
+        cfg = self.load_cfg()
+        if not cfg.get("enabled", True):
+            return None
+        pa = cfg.get("pct_airbag")
+        if isinstance(pa, dict) and pa.get("enabled"):
+            return pa
+        return None
+
+    def pct_airbag_enabled(self):
+        return self.pct_airbag_cfg() is not None
+
+    def stake_sizing_mode(self):
+        """'pct_airbag' (takes precedence) / 'equity_ladder' / None."""
+        if self.pct_airbag_enabled():
+            return "pct_airbag"
+        if self.equity_ladder_enabled():
+            return "equity_ladder"
+        return None
+
+    def wants_minute_equity(self):
+        """Engine feeds equity every closed minute only when pct_airbag runs."""
+        return self.pct_airbag_enabled()
+
+    def _update_pct_airbag(self, pa, eq, now_sec, journal_fn, log_fn):
+        ts = float(now_sec if now_sec is not None else time.time())
+        hold_sec = float(pa["up_hold_days"]) * 86400.0
+        args = (pa["top_pct"], pa["tier_ratios"], pa["min_stake_u"], pa["max_stake_u"])
+        with self._lock:
+            st = self._state.get("pct_airbag")
+            if not isinstance(st, dict):
+                st = pct_airbag_new_state()
+                self._state["pct_airbag"] = st
+            old_anchor = st.get("anchor_eq")
+            old_stakes = pct_airbag_stakes(old_anchor, *args) if old_anchor is not None else None
+            event, changed = pct_airbag_step(st, eq, ts, hold_sec, float(pa["sample_sec"]))
+            new_anchor = float(st["anchor_eq"])
+            new_stakes = pct_airbag_stakes(new_anchor, *args)
+            self._state["pct_airbag_last_eq"] = round(eq, 2)
+            stakes_changed = old_stakes is not None and new_stakes != old_stakes
+            if event in ("init", "up") or stakes_changed:
+                self._state["pct_airbag_updated_ts"] = round(ts, 1)
+            if event in ("init", "up") or stakes_changed or (
+                    (changed or event == "down") and ts - self._pct_last_save_ts >= 60.0):
+                self.save_state()
+                self._pct_last_save_ts = ts
+
+            if event == "init":
+                if journal_fn:
+                    journal_fn({"type": "PCT_AIRBAG_INIT", "anchor_eq": round(new_anchor, 2),
+                                "top_pct": pa["top_pct"], "stakes_u": new_stakes,
+                                "up_hold_days": pa["up_hold_days"], "equity_u": round(eq, 2)})
+                if log_fn:
+                    log_fn(f"dynamic_loop: pct_airbag init anchor={new_anchor:.2f}U "
+                           f"top={pa['top_pct']:.2f}% stakes={new_stakes} "
+                           f"hold={pa['up_hold_days']:.1f}d")
+            elif event == "up" or stakes_changed:
+                direction = "UP" if new_anchor > float(old_anchor) else "DOWN"
+                if journal_fn:
+                    journal_fn({"type": "PCT_AIRBAG_SHIFT", "direction": direction,
+                                "from_anchor_eq": round(float(old_anchor), 2),
+                                "to_anchor_eq": round(new_anchor, 2),
+                                "from_stakes_u": old_stakes, "to_stakes_u": new_stakes,
+                                "top_pct": pa["top_pct"], "equity_u": round(eq, 2)})
+                if log_fn:
+                    log_fn(f"dynamic_loop: PCT_AIRBAG {direction} anchor "
+                           f"{float(old_anchor):.2f} -> {new_anchor:.2f}U "
+                           f"stakes {old_stakes} -> {new_stakes} (equity={eq:.2f}U)")
+                if self.notifier is not None and stakes_changed:
+                    arrow = f"站稳 {pa['up_hold_days']:.0f} 天自动加注" if direction == "UP" else "净值回落自动缩注"
+                    self.notifier.notify_async(
+                        subject=f"百分比气囊{arrow}：{old_stakes} → {new_stakes} U（基准 {new_anchor:.0f}U）",
+                        body_text=(
+                            f"百分比安全气囊基准净值已调整：\n\n"
+                            f"- 基准净值：{float(old_anchor):.2f} U → {new_anchor:.2f} U\n"
+                            f"- 三档注额：{old_stakes} → {new_stakes} U（最高档 {pa['top_pct']:.2f}%）\n"
+                            f"- 当前总净值（含在途单）：{eq:.2f} U"
+                        ),
+                        cooldown_key=f"pct_airbag_{direction}",
+                        cooldown_sec=1800,
+                        log_fn=log_fn,
+                    )
+            return {"name": f"pct{pa['top_pct']:.2f}%", "stakes_u": new_stakes,
+                    "anchor_eq": round(new_anchor, 2), "event": event}
+
+    def pct_airbag_status(self, now_sec=None):
+        """Snapshot for reports/dashboards (None when pct_airbag is off)."""
+        pa = self.pct_airbag_cfg()
+        if pa is None:
+            return None
+        ts = float(now_sec if now_sec is not None else time.time())
+        hold_sec = float(pa["up_hold_days"]) * 86400.0
+        with self._lock:
+            st = dict(self._state.get("pct_airbag") or {})
+            last_eq = self._state.get("pct_airbag_last_eq")
+        anchor = st.get("anchor_eq")
+        started = st.get("started_ts")
+        wmin = pct_airbag_window_min(st, ts, hold_sec)
+        observed = (ts - float(started)) if started is not None else 0.0
+        return {
+            "top_pct": pa["top_pct"],
+            "anchor_eq": None if anchor is None else round(float(anchor), 2),
+            "stakes_u": pct_airbag_stakes(anchor, pa["top_pct"], pa["tier_ratios"],
+                                          pa["min_stake_u"], pa["max_stake_u"]),
+            "last_eq": last_eq,
+            "window_min_eq": None if wmin is None else round(wmin, 2),
+            "up_hold_days": pa["up_hold_days"],
+            "observed_days": round(observed / 86400.0, 2),
+        }
+
     # ---------- Equity-based stake ladder with hysteresis ----------
     def equity_ladder_enabled(self):
         cfg = self.load_cfg()
@@ -356,7 +605,10 @@ class DynamicLoopManager:
         - Step UP only after equity holds >= next rung's up_u for `up_hold_days` consecutive days
           (prevents whipsaw on brief peak spikes).
         `equity_u` must be total account equity (free cash + in-flight live stakes)."""
-        if not self.equity_ladder_enabled() or equity_u is None:
+        if equity_u is None:
+            return None
+        pa = self.pct_airbag_cfg()
+        if pa is None and not self.equity_ladder_enabled():
             return None
         try:
             eq = float(equity_u)
@@ -364,6 +616,8 @@ class DynamicLoopManager:
             return None
         if not math.isfinite(eq) or eq < 0:
             return None
+        if pa is not None:
+            return self._update_pct_airbag(pa, eq, now_sec, journal_fn, log_fn)
         cfg = self.load_cfg()
         el_cfg = cfg.get("equity_ladder") or {}
         rungs = el_cfg.get("rungs") or []
@@ -478,7 +732,17 @@ class DynamicLoopManager:
 
     def resolve_equity_stakes(self, fallback_stakes):
         """Return (stakes_dict, rung_name, rung_idx) when equity_ladder is enabled,
-        otherwise (fallback_stakes, None, None)."""
+        otherwise (fallback_stakes, None, None).
+        When pct_airbag is enabled it takes precedence: returns
+        (stakes_dict, label, anchor_eq)."""
+        pa = self.pct_airbag_cfg()
+        if pa is not None:
+            with self._lock:
+                anchor = (self._state.get("pct_airbag") or {}).get("anchor_eq")
+            st = pct_airbag_stakes(anchor, pa["top_pct"], pa["tier_ratios"],
+                                   pa["min_stake_u"], pa["max_stake_u"])
+            label = f"pct{pa['top_pct']:.2f}%@{float(anchor):.0f}U" if anchor is not None else f"pct{pa['top_pct']:.2f}%@cold"
+            return {0: st[0], 1: st[1], 2: st[2]}, label, anchor
         if not self.equity_ladder_enabled():
             return fallback_stakes, None, None
         cfg = self.load_cfg()
@@ -808,7 +1072,14 @@ class DynamicLoopManager:
                 f"- **当前波动率阈值**：半仓 `{self.effective_vol_half_T():.6f}` / 停单 `{self.effective_vol_stop_T():.6f}`",
                 f"- **当前自动软禁用策略 ({len(self._soft_disabled_set)} 个)**：`{', '.join(sorted(self._soft_disabled_set)) or '无'}`",
             ]
-            if self.equity_ladder_enabled():
+            _pas = self.pct_airbag_status(now_sec)
+            if _pas is not None:
+                lines.append(
+                    f"- **百分比气囊**：最高档 `{_pas['top_pct']:.2f}%`，基准净值 "
+                    f"`{(_pas['anchor_eq'] or 0):.1f} U`，三档注额 `{_pas['stakes_u']} U`，"
+                    f"近 {_pas['up_hold_days']:.0f} 天最低净值 `{(_pas['window_min_eq'] or 0):.1f} U`"
+                )
+            elif self.equity_ladder_enabled():
                 _es, _ename, _elvl = self.resolve_equity_stakes({})
                 _leq = self._state.get("equity_ladder_last_eq")
                 lines.append(

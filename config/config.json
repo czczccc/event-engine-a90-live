@@ -38,6 +38,15 @@
         {"name": "L5_大资金", "stakes_u": [20, 40, 100], "up_u": 11000, "down_u": 8000},
         {"name": "L6_顶格250", "stakes_u": [50, 100, 250], "up_u": 25000, "down_u": 17500}
       ]
+    },
+    "pct_airbag": {
+      "enabled": false,
+      "top_pct": 0.8,
+      "tier_ratios": [0.2, 0.4, 1.0],
+      "up_hold_days": 3,
+      "min_stake_u": 5,
+      "max_stake_u": 250,
+      "sample_sec": 300
     }
   },
   "paper_sim": {

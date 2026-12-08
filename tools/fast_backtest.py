@@ -912,6 +912,14 @@ def replay_closed_loop(
     # Equity ladder (Airbag edition: Fast-Down / Slow-Up hysteresis)
     equity_ladder_rungs=None,
     equity_ladder_hold_days=5.0,
+    # Hysteresis percentage airbag (takes precedence over the ladder when set).
+    # pct_airbag_top_pct is a PERCENT (0.8 = 0.8%); logic shared with src/dynamic_loop.py.
+    pct_airbag_top_pct=None,
+    pct_airbag_hold_days=3.0,
+    pct_airbag_tier_ratios=(0.2, 0.4, 1.0),
+    pct_airbag_sample_sec=300.0,
+    pct_airbag_min_u=5,
+    pct_airbag_max_u=250,
 ):
     """Strictly causal 3-layer closed-loop replay (Fast + Medium Shadow Ledger + Slow Rebalance)."""
     t0 = time.time()
@@ -988,6 +996,35 @@ def replay_closed_loop(
             else:
                 break
 
+    # pct_airbag state (exactly the same step/stake functions as live)
+    pct_on = pct_airbag_top_pct is not None
+    pct_st = None
+    pct_shifts = 0
+    pct_min_anchor = None
+    if pct_on:
+        sys.path.insert(0, str(LIVE_ROOT / "src"))
+        from dynamic_loop import pct_airbag_new_state, pct_airbag_stakes, pct_airbag_step  # noqa: E402
+        _pct_hold_sec = max(0.0, float(pct_airbag_hold_days)) * 86400.0
+        pct_st = pct_airbag_new_state()
+        _pct_args = (float(pct_airbag_top_pct), tuple(pct_airbag_tier_ratios),
+                     int(pct_airbag_min_u), int(pct_airbag_max_u))
+        pct_airbag_step(pct_st, float(bankroll_u), start_min * 60, _pct_hold_sec,
+                        float(pct_airbag_sample_sec))
+        pct_min_anchor = float(bankroll_u)
+
+    def _update_pct(eq_now, now_s):
+        nonlocal pct_shifts, pct_min_anchor
+        if not pct_on:
+            return
+        prev = pct_st["anchor_eq"]
+        prev_st = pct_airbag_stakes(prev, *_pct_args) if prev is not None else None
+        pct_airbag_step(pct_st, eq_now, now_s, _pct_hold_sec, float(pct_airbag_sample_sec))
+        a = pct_st["anchor_eq"]
+        if pct_min_anchor is None or a < pct_min_anchor:
+            pct_min_anchor = a
+        if prev_st is not None and pct_airbag_stakes(a, *_pct_args) != prev_st:
+            pct_shifts += 1
+
     def _update_eq_ladder(eq_now, now_s):
         nonlocal eq_lvl, up_since_s, ladder_shifts
         if not equity_ladder_rungs or eq_lvl is None:
@@ -1053,6 +1090,7 @@ def replay_closed_loop(
             if daily_stop_pct is not None and daily[dy][1] <= -daily_stop_pct * max(bankroll_u, eq):
                 daily_halted.add(dy)
             _update_eq_ladder(eq, es)
+            _update_pct(eq, es)
 
     def run_slow(now_s):
         nonlocal vol_stop_T, vol_half_T, rebal_cnt
@@ -1159,7 +1197,10 @@ def replay_closed_loop(
             pin, pout = pin_col[i], pout_col[i]
             if not (pin == pin and pout == pout and pin > 0 and pout > 0):
                 continue
-            if equity_ladder_rungs and eq_lvl is not None:
+            if pct_on:
+                _update_pct(cash + sum(x[2] for x in pending_live), fs)
+                active_stakes = pct_airbag_stakes(pct_st["anchor_eq"], *_pct_args)
+            elif equity_ladder_rungs and eq_lvl is not None:
                 active_stakes = equity_ladder_rungs[eq_lvl]["stakes_u"]
             else:
                 active_stakes = stakes
@@ -1214,6 +1255,13 @@ def replay_closed_loop(
         "half_stake_orders": half_cnt, "halted_days": len(daily_halted),
         "rebalances": rebal_cnt, "end_soft_disabled": sorted(soft_disabled),
         "ladder_shifts": ladder_shifts,
+        "pct_airbag": ({
+            "top_pct": float(pct_airbag_top_pct), "hold_days": float(pct_airbag_hold_days),
+            "end_anchor_eq": round(float(pct_st["anchor_eq"]), 1) if pct_st["anchor_eq"] is not None else None,
+            "min_anchor_eq": round(float(pct_min_anchor), 1) if pct_min_anchor is not None else None,
+            "end_stakes_u": pct_airbag_stakes(pct_st["anchor_eq"], *_pct_args),
+            "stake_shifts": pct_shifts,
+        } if pct_on else None),
         "end_ladder_rung": equity_ladder_rungs[eq_lvl]["name"] if (equity_ladder_rungs and eq_lvl is not None) else None,
         "profit_days": sum(1 for v in daily.values() if v[1] > 0),
         "loss_days": sum(1 for v in daily.values() if v[1] < 0),
@@ -1258,6 +1306,8 @@ def cmd_run(args):
             raise ValueError("3-layer closed-loop replay (default) requires --from and --to")
         ladder_rungs = None
         ladder_hold = 5.0
+        if args.pct_airbag is not None and not (0.0 < args.pct_airbag <= 1.0):
+            raise ValueError("--pct-airbag must be in (0, 1.0] percent (Kelly red line)")
         if args.equity_ladder:
             sys.path.insert(0, str(LIVE_ROOT / "src"))
             from dynamic_loop import DEFAULT_EQUITY_LADDER  # noqa: E402
@@ -1276,8 +1326,15 @@ def cmd_run(args):
             soft_disable_ev=args.soft_disable_ev, revive_ev=args.revive_ev,
             equity_ladder_rungs=ladder_rungs,
             equity_ladder_hold_days=ladder_hold,
+            pct_airbag_top_pct=args.pct_airbag,
+            pct_airbag_hold_days=args.pct_hold_days,
         )
         _ltag = f" | ladder={res['end_ladder_rung']}({res['ladder_shifts']} shifts)" if args.equity_ladder else ""
+        if res.get("pct_airbag"):
+            _p = res["pct_airbag"]
+            _ltag = (f" | pct_airbag={_p['top_pct']}% anchor_end={_p['end_anchor_eq']}U "
+                     f"anchor_min={_p['min_anchor_eq']}U stakes_end={_p['end_stakes_u']} "
+                     f"({_p['stake_shifts']} stake shifts)")
         print(f"\n[3-LAYER CLOSED-LOOP in {res['elapsed_ms']} ms] "
               f"n={res['n']} | WR={res['wr_pct']}% | PnL={res['pnl_u']:+.1f}U ({res['return_pct']:+.1f}%) | "
               f"Final={res['final_eq_u']:.1f}U | Min={res['min_eq_u']:.1f}U | "
@@ -1340,7 +1397,7 @@ def main():
     r.add_argument("--vol-gate", default="0.0012704515462414628", help="a90 vol gate T or 'off'")
     r.add_argument("--tiers", default=None, help="Custom tier_state.json path")
     r.add_argument("--retier-train", default=None, help="Walk-forward train window YYYY-MM-DD:YYYY-MM-DD")
-    r.add_argument("--drop-ev-below", type=float, default=None, help="Auto-disable cells with train EV% < cut")
+    r.add_argument("--drop-ev-below", type=float, default=None, help="Auto-disable cells with train EV%% < cut")
     r.add_argument("--closed-loop", action="store_true", default=True, help="3-layer causal closed-loop simulation (DEFAULT)")
     r.add_argument("--static", action="store_true", help="Legacy static replay without 3-layer dynamic closed-loop")
     r.add_argument("--lookback-days", type=int, default=60)
@@ -1352,6 +1409,11 @@ def main():
     r.add_argument("--revive-ev", type=float, default=0.5)
     r.add_argument("--equity-ladder", action="store_true",
                    help="Enable Scheme-1 6-rung wallet-equity hysteresis stake ladder")
+    r.add_argument("--pct-airbag", type=float, default=None, metavar="TOP_PCT",
+                   help="Hysteresis percentage airbag: top-tier stake = TOP_PCT%% of anchor equity "
+                        "(tiers 0.2/0.4/1.0 x, clamp 5..250U; 0 < TOP_PCT <= 1.0). Overrides --equity-ladder")
+    r.add_argument("--pct-hold-days", type=float, default=3.0,
+                   help="pct_airbag slow-up window: rolling N-day minimum equity (default 3)")
     r.add_argument("--by-cell", action="store_true")
     r.set_defaults(func=cmd_run)
 

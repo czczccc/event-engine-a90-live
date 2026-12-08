@@ -56,6 +56,17 @@ event-engine-a90-live/
 | `dynamic_loop.emergency_daily_stop_pct` | `0.15` | 极端单日实盘亏损达到 15% 触发当日防爆仓熔断，次日 UTC 00:00 自动恢复 |
 | `dynamic_loop.soft_disable_ev_pct` / `revive_ev_pct` | `-3.0` / `+0.5` | 近 60 天 `EV < -3%`（≥15 单）自动软停；影子账本回到 `≥ +0.5%` 自动复活 |
 
+## 百分比安全气囊（`dynamic_loop.pct_airbag`，默认关闭）
+
+开启后优先于 7 档 `equity_ladder`：
+
+- **基准净值 `anchor_eq`**：总净值（可用余额 + 在途本金）一跌破基准，基准立刻降到当前净值；只有过去 `up_hold_days`（默认 3）天的最低净值高于基准、且已观察满 3 天，才把基准抬到这个最低值。引擎每分钟采样一次净值，状态持久化在 `runtime/dynamic_state.json`（重启不丢窗口）。
+- **三档注额**：`anchor_eq × top_pct% × [0.2, 0.4, 1.0]`，四舍五入后卡在 `[5, 250] U`；遇 G1b 高波再半仓（保底 5U）。
+- **`top_pct` 是百分数**（`0.8` = 0.8%），硬上限 `1.0`，超出或配置写错一律视为关闭（不会误开重仓）。
+- 热重载：改 `config.json` 即生效；journal 记录 `PCT_AIRBAG_INIT` / `PCT_AIRBAG_SHIFT`，下单记录带 `anchor_eq` 与 `tiering_mode=pct_airbag:...`。
+- 回测：`python tools/fast_backtest.py run --cache 2026_ytd --from 2026-01-01 --to 2026-12-31 --bankroll 5000 --pct-airbag 0.8`（`--pct-hold-days` 可调）。
+- 单测：`python -m unittest discover -s tests -v`。
+
 ## 常用操作
 
 * **纯模拟盘启动**：确保 `control/token.json` 不存在（或临时删掉 `control/ARM`），运行 `python3 run.py`。

@@ -6205,6 +6205,7 @@ class Engine:
         _stake, _tier, _tmode = resolve_stake(play, coin)
         _half_stake = False
         _eq_rung = None
+        _anchor_eq = None
         _dyn = getattr(self, "dyn", None)
         if _dyn is not None and _dyn.is_enabled():
             _eq_now = self._live_equity_u()
@@ -6217,11 +6218,13 @@ class Engine:
                 if _dt != _tier:
                     _tier = _dt
                     _tmode = "dynamic_loop"
-            _eq_stakes, _eq_rung, _ = _dyn.resolve_equity_stakes(TIER_STAKES)
+            _eq_stakes, _eq_rung, _eq_ref = _dyn.resolve_equity_stakes(TIER_STAKES)
             if _tier in _eq_stakes:
                 _stake = _eq_stakes[_tier]
                 if _eq_rung is not None:
-                    _tmode = f"equity_ladder:{_eq_rung}"
+                    _tmode = f"{_dyn.stake_sizing_mode() or 'equity_ladder'}:{_eq_rung}"
+                    if _dyn.pct_airbag_enabled() and _eq_ref is not None:
+                        _anchor_eq = round(float(_eq_ref), 2)
             _v60_now = self._effective_vol60(coin, trig_idx - 1)
             if _dyn.should_half_stake(_v60_now):
                 _stake = max(5, int(_stake) // 2)
@@ -6236,6 +6239,8 @@ class Engine:
                 "payout_ratio": pr_str, "time_increments": inc, "H": H}
         if _eq_rung is not None:
             base["equity_rung"] = _eq_rung
+        if _anchor_eq is not None:
+            base["anchor_eq"] = _anchor_eq
         if samebar is not None:
             base["samebar"] = samebar
         if entry_sec is not None:
@@ -7214,6 +7219,13 @@ class Engine:
             self.dyn.record_vol60(cs.coin, idx, (idx + 1) * 60, _v60_cl)
             self.dyn.settle_shadow(cs.coin, idx, ohlc[3], now_sec=(idx + 1) * 60)
             self.dyn.on_minute_tick(journal_fn=self.journal, log_fn=log)
+            if self.dyn.wants_minute_equity():
+                # pct_airbag: sample equity every closed minute so the
+                # rolling N-day floor sees intraday dips, not only settles.
+                _eq_min = self._live_equity_u()
+                if _eq_min is not None:
+                    self.dyn.update_equity_ladder(
+                        _eq_min, journal_fn=self.journal, log_fn=log)
         self._maybe_flush()
 
     def ingest_closed_bar(self, cs, open_ms, ohlc):
