@@ -150,18 +150,25 @@ def build_snapshot():
         if pa.get("enabled") and dl_blk.get("enabled", True):
             pst = dyn.get("pct_airbag") or {}
             anchor = pst.get("anchor_eq")
+            top = float(pa["top_pct"])
+            lvl_name = None
+            ltp = pa.get("ladder_top_pcts")
+            if ltp and el_cfg.get("enabled") and len(rungs) == len(ltp) and cur_lvl is not None:
+                top = float(ltp[cur_lvl])
+                lvl_name = rungs[cur_lvl].get("name")
             hold_sec = float(pa["up_hold_days"]) * 86400.0
             wmin = pct_airbag_window_min(pst, now, hold_sec)
             started = pst.get("started_ts")
             observed_days = ((now - float(started)) / 86400.0) if started is not None else 0.0
             pct = {
-                "top_pct": pa["top_pct"],
-                "tier_pcts": [round(pa["top_pct"] * r, 3) for r in pa["tier_ratios"]],
+                "top_pct": top,
+                "ladder_rung": lvl_name,
+                "tier_pcts": [round(top * r, 3) for r in pa["tier_ratios"]],
                 "anchor_eq": None if anchor is None else round(float(anchor), 2),
-                "stakes_u": pct_airbag_stakes(anchor, pa["top_pct"], pa["tier_ratios"],
+                "stakes_u": pct_airbag_stakes(anchor, top, pa["tier_ratios"],
                                               pa["min_stake_u"], pa["max_stake_u"]),
                 "half_stakes_u": [max(5, int(x) // 2) for x in pct_airbag_stakes(
-                    anchor, pa["top_pct"], pa["tier_ratios"], pa["min_stake_u"], pa["max_stake_u"])],
+                    anchor, top, pa["tier_ratios"], pa["min_stake_u"], pa["max_stake_u"])],
                 "window_min_eq": None if wmin is None else round(wmin, 2),
                 "up_hold_days": pa["up_hold_days"],
                 "hold_progress_pct": round(min(100.0, max(0.0, observed_days / pa["up_hold_days"] * 100.0)), 1)
@@ -456,7 +463,7 @@ async function refresh() {
       const p = ab.pct;
       const f1 = v => (v === null || v === undefined) ? '-' : Number(v).toFixed(1);
       document.getElementById('ladder-title').textContent =
-        `百分比安全气囊（最高档 ${p.top_pct}% · 往下秒降 · 近 ${p.up_hold_days} 天最低净值站稳才上调）`;
+        `百分比安全气囊（${p.ladder_rung ? '7 档当前 ' + p.ladder_rung + ' · ' : ''}最高档 ${p.top_pct}% · 往下秒降 · 近 ${p.up_hold_days} 天最低净值站稳才上调）`;
       const names = ['0 级', '1 级', '2 级'];
       document.getElementById('rungs').innerHTML = `
         <div class="rung active">

@@ -276,6 +276,40 @@ class TestManager(unittest.TestCase):
         fb = {0: 5, 1: 10, 2: 10}
         self.assertEqual(m.resolve_equity_stakes(fb)[0], fb)
 
+    def test_ladder_picks_percentage_set(self):
+        m_map = [0.5, 0.5, 0.5, 0.8, 0.8, 1.0, 1.0]
+        self.write_cfg(pct={"enabled": True, "top_pct": 0.8, "ladder_top_pcts": m_map}, ladder=True)
+        m = self.mgr()
+        self.assertTrue(m.pct_ladder_combined())
+        jr = []
+        m.update_equity_ladder(15000, now_sec=T0, journal_fn=jr.append)   # cold -> L5 -> 1.0%
+        st, label, anchor = m.resolve_equity_stakes({})
+        self.assertEqual(st, {0: 30, 1: 60, 2: 150})
+        self.assertIn("/L5", label)
+        m.update_equity_ladder(9000, now_sec=T0 + 60, journal_fn=jr.append)  # L5 holds (down<8000)
+        self.assertEqual(m.resolve_equity_stakes({})[0], {0: 18, 1: 36, 2: 90})
+        m.update_equity_ladder(7000, now_sec=T0 + 120, journal_fn=jr.append)  # fast down to L4 -> 0.8%
+        self.assertEqual(m.pct_effective_top(), (0.8, 4))
+        self.assertEqual(m.resolve_equity_stakes({})[0], {0: 11, 1: 22, 2: 56})
+        shifts = [r for r in jr if r["type"] == "PCT_AIRBAG_SHIFT"]
+        self.assertEqual(shifts[-1]["from_top_pct"], 1.0)
+        self.assertEqual(shifts[-1]["top_pct"], 0.8)
+        self.assertEqual(shifts[-1]["direction"], "DOWN")
+        m.update_equity_ladder(1500, now_sec=T0 + 180)  # deep loss -> L1 -> 0.5%
+        self.assertEqual(m.pct_effective_top(), (0.5, 1))
+        self.assertEqual(m.resolve_equity_stakes({})[0], {0: 5, 1: 5, 2: 8})
+
+    def test_ladder_map_ignored_without_ladder_or_bad_len(self):
+        self.write_cfg(pct={"enabled": True, "top_pct": 0.8,
+                            "ladder_top_pcts": [0.5, 0.5, 0.5, 0.8, 0.8, 1.0, 1.0]}, ladder=False)
+        m = self.mgr()
+        m.update_equity_ladder(15000, now_sec=T0)
+        self.assertEqual(m.pct_effective_top(), (0.8, None))
+        self.write_cfg(pct={"enabled": True, "top_pct": 0.8, "ladder_top_pcts": [0.5, 1.0]}, ladder=True)
+        self.assertFalse(m.pct_ladder_combined())
+        self.assertEqual(m.pct_effective_top()[0], 0.8)
+        self.assertFalse(_parse_pct_airbag({"enabled": True, "ladder_top_pcts": [0.5, 2.0]})["enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()

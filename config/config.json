@@ -46,7 +46,8 @@
       "up_hold_days": 3,
       "min_stake_u": 5,
       "max_stake_u": 250,
-      "sample_sec": 300
+      "sample_sec": 300,
+      "ladder_top_pcts": [0.5, 0.5, 0.5, 0.8, 0.8, 1.0, 1.0]
     }
   },
   "paper_sim": {

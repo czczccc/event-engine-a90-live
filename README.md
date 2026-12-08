@@ -65,6 +65,7 @@ event-engine-a90-live/
 - **`top_pct` 是百分数**（`0.8` = 0.8%），硬上限 `1.0`，超出或配置写错一律视为关闭（不会误开重仓）。
 - 热重载：改 `config.json` 即生效；journal 记录 `PCT_AIRBAG_INIT` / `PCT_AIRBAG_SHIFT`，下单记录带 `anchor_eq` 与 `tiering_mode=pct_airbag:...`。
 - 回测：`python tools/fast_backtest.py run --cache 2026_ytd --from 2026-01-01 --to 2026-12-31 --bankroll 5000 --pct-airbag 0.8`（`--pct-hold-days` 可调）。
+- **7 档选比例（叠加模式）**：`pct_airbag.ladder_top_pcts` 给 7 档各配一个最高档比例（默认 `[0.5,0.5,0.5,0.8,0.8,1.0,1.0]`，即 L0～L2 用 0.5%、L3～L4 用 0.8%、L5～L6 用 1.0%），并同时打开 `equity_ladder.enabled` 时生效：7 档按净值秒降 / 站稳 3 天升档决定用哪套比例，百分比气囊按基准净值算具体金额。回测：`--pct-ladder-map 0.5,0.5,0.5,0.8,0.8,1.0,1.0`。
 - 单测：`python -m unittest discover -s tests -v`。
 
 ## 常用操作

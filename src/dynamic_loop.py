@@ -84,6 +84,10 @@ DEFAULT_PCT_AIRBAG = {
     "min_stake_u": 5,
     "max_stake_u": 250,
     "sample_sec": 300.0,
+    # Optional per-ladder-rung top_pct (one per equity_ladder rung).  When set
+    # AND equity_ladder.enabled, the 7-rung ladder (fast down / hold-to-up)
+    # picks WHICH percentage set is active; pct_airbag sizes the stakes.
+    "ladder_top_pcts": None,
 }
 DEFAULT_CFG["pct_airbag"] = DEFAULT_PCT_AIRBAG
 
@@ -106,7 +110,17 @@ def _parse_pct_airbag(raw_blk):
         if not isinstance(tr, list) or len(tr) != 3:
             return off
         out["tier_ratios"] = [float(x) for x in tr]
+        ltp = raw_blk.get("ladder_top_pcts")
+        if ltp is None:
+            out["ladder_top_pcts"] = None
+        elif isinstance(ltp, list) and ltp:
+            out["ladder_top_pcts"] = [float(x) for x in ltp]
+        else:
+            return off
     except (TypeError, ValueError):
+        return off
+    if out["ladder_top_pcts"] is not None and not all(
+            math.isfinite(x) and 0.0 < x <= PCT_AIRBAG_MAX_TOP_PCT for x in out["ladder_top_pcts"]):
         return off
     if not (math.isfinite(out["top_pct"]) and 0.0 < out["top_pct"] <= PCT_AIRBAG_MAX_TOP_PCT):
         return off
@@ -479,6 +493,29 @@ class DynamicLoopManager:
             return pa
         return None
 
+    def pct_ladder_combined(self, pa=None):
+        """True when the equity ladder picks the active percentage set."""
+        pa = pa if pa is not None else self.pct_airbag_cfg()
+        if pa is None or not pa.get("ladder_top_pcts") or not self.equity_ladder_enabled():
+            return False
+        rungs = (self.load_cfg().get("equity_ladder") or {}).get("rungs") or []
+        return len(rungs) == len(pa["ladder_top_pcts"])
+
+    def pct_effective_top(self, pa=None):
+        """(top_pct, ladder_level or None) currently in force."""
+        pa = pa if pa is not None else self.pct_airbag_cfg()
+        if pa is None:
+            return None, None
+        if self.pct_ladder_combined(pa):
+            rungs = (self.load_cfg().get("equity_ladder") or {}).get("rungs") or []
+            with self._lock:
+                lvl = self._state.get("equity_ladder_level")
+                if not isinstance(lvl, int) or not (0 <= lvl < len(rungs)):
+                    eq = self._state.get("pct_airbag_last_eq")
+                    lvl = self._cold_ladder_level(rungs, float(eq)) if eq is not None else 0
+            return float(pa["ladder_top_pcts"][lvl]), lvl
+        return float(pa["top_pct"]), None
+
     def pct_airbag_enabled(self):
         return self.pct_airbag_cfg() is not None
 
@@ -494,20 +531,22 @@ class DynamicLoopManager:
         """Engine feeds equity every closed minute only when pct_airbag runs."""
         return self.pct_airbag_enabled()
 
-    def _update_pct_airbag(self, pa, eq, now_sec, journal_fn, log_fn):
+    def _update_pct_airbag(self, pa, eq, now_sec, journal_fn, log_fn, top_before=None):
         ts = float(now_sec if now_sec is not None else time.time())
         hold_sec = float(pa["up_hold_days"]) * 86400.0
-        args = (pa["top_pct"], pa["tier_ratios"], pa["min_stake_u"], pa["max_stake_u"])
+        top_now, _lvl = self.pct_effective_top(pa)
+        top_before = top_now if top_before is None else top_before
+        rest = (pa["tier_ratios"], pa["min_stake_u"], pa["max_stake_u"])
         with self._lock:
             st = self._state.get("pct_airbag")
             if not isinstance(st, dict):
                 st = pct_airbag_new_state()
                 self._state["pct_airbag"] = st
             old_anchor = st.get("anchor_eq")
-            old_stakes = pct_airbag_stakes(old_anchor, *args) if old_anchor is not None else None
+            old_stakes = pct_airbag_stakes(old_anchor, top_before, *rest) if old_anchor is not None else None
             event, changed = pct_airbag_step(st, eq, ts, hold_sec, float(pa["sample_sec"]))
             new_anchor = float(st["anchor_eq"])
-            new_stakes = pct_airbag_stakes(new_anchor, *args)
+            new_stakes = pct_airbag_stakes(new_anchor, top_now, *rest)
             self._state["pct_airbag_last_eq"] = round(eq, 2)
             stakes_changed = old_stakes is not None and new_stakes != old_stakes
             if event in ("init", "up") or stakes_changed:
@@ -520,23 +559,28 @@ class DynamicLoopManager:
             if event == "init":
                 if journal_fn:
                     journal_fn({"type": "PCT_AIRBAG_INIT", "anchor_eq": round(new_anchor, 2),
-                                "top_pct": pa["top_pct"], "stakes_u": new_stakes,
+                                "top_pct": top_now, "ladder_level": _lvl, "stakes_u": new_stakes,
                                 "up_hold_days": pa["up_hold_days"], "equity_u": round(eq, 2)})
                 if log_fn:
                     log_fn(f"dynamic_loop: pct_airbag init anchor={new_anchor:.2f}U "
-                           f"top={pa['top_pct']:.2f}% stakes={new_stakes} "
+                           f"top={top_now:.2f}% stakes={new_stakes} "
                            f"hold={pa['up_hold_days']:.1f}d")
             elif event == "up" or stakes_changed:
-                direction = "UP" if new_anchor > float(old_anchor) else "DOWN"
+                if stakes_changed:
+                    direction = "UP" if sum(new_stakes) > sum(old_stakes) else "DOWN"
+                else:
+                    direction = "UP" if new_anchor > float(old_anchor) else "DOWN"
                 if journal_fn:
                     journal_fn({"type": "PCT_AIRBAG_SHIFT", "direction": direction,
                                 "from_anchor_eq": round(float(old_anchor), 2),
                                 "to_anchor_eq": round(new_anchor, 2),
                                 "from_stakes_u": old_stakes, "to_stakes_u": new_stakes,
-                                "top_pct": pa["top_pct"], "equity_u": round(eq, 2)})
+                                "from_top_pct": top_before, "top_pct": top_now,
+                                "ladder_level": _lvl, "equity_u": round(eq, 2)})
                 if log_fn:
                     log_fn(f"dynamic_loop: PCT_AIRBAG {direction} anchor "
                            f"{float(old_anchor):.2f} -> {new_anchor:.2f}U "
+                           f"top {top_before:.2f}% -> {top_now:.2f}% "
                            f"stakes {old_stakes} -> {new_stakes} (equity={eq:.2f}U)")
                 if self.notifier is not None and stakes_changed:
                     arrow = f"站稳 {pa['up_hold_days']:.0f} 天自动加注" if direction == "UP" else "净值回落自动缩注"
@@ -545,14 +589,14 @@ class DynamicLoopManager:
                         body_text=(
                             f"百分比安全气囊基准净值已调整：\n\n"
                             f"- 基准净值：{float(old_anchor):.2f} U → {new_anchor:.2f} U\n"
-                            f"- 三档注额：{old_stakes} → {new_stakes} U（最高档 {pa['top_pct']:.2f}%）\n"
+                            f"- 三档注额：{old_stakes} → {new_stakes} U（最高档 {top_before:.2f}% → {top_now:.2f}%）\n"
                             f"- 当前总净值（含在途单）：{eq:.2f} U"
                         ),
                         cooldown_key=f"pct_airbag_{direction}",
                         cooldown_sec=1800,
                         log_fn=log_fn,
                     )
-            return {"name": f"pct{pa['top_pct']:.2f}%", "stakes_u": new_stakes,
+            return {"name": f"pct{top_now:.2f}%", "stakes_u": new_stakes,
                     "anchor_eq": round(new_anchor, 2), "event": event}
 
     def pct_airbag_status(self, now_sec=None):
@@ -569,10 +613,12 @@ class DynamicLoopManager:
         started = st.get("started_ts")
         wmin = pct_airbag_window_min(st, ts, hold_sec)
         observed = (ts - float(started)) if started is not None else 0.0
+        top_now, lvl = self.pct_effective_top(pa)
         return {
-            "top_pct": pa["top_pct"],
+            "top_pct": top_now,
+            "ladder_level": lvl,
             "anchor_eq": None if anchor is None else round(float(anchor), 2),
-            "stakes_u": pct_airbag_stakes(anchor, pa["top_pct"], pa["tier_ratios"],
+            "stakes_u": pct_airbag_stakes(anchor, top_now, pa["tier_ratios"],
                                           pa["min_stake_u"], pa["max_stake_u"]),
             "last_eq": last_eq,
             "window_min_eq": None if wmin is None else round(wmin, 2),
@@ -599,7 +645,7 @@ class DynamicLoopManager:
                 break
         return lvl
 
-    def update_equity_ladder(self, equity_u, now_sec=None, journal_fn=None, log_fn=None):
+    def update_equity_ladder(self, equity_u, now_sec=None, journal_fn=None, log_fn=None, _ladder_only=False):
         """Update equity ladder rung using Fast-Down / Slow-Up hysteresis:
         - Step DOWN immediately when equity drops below current rung's down_u (airbag survival).
         - Step UP only after equity holds >= next rung's up_u for `up_hold_days` consecutive days
@@ -616,8 +662,15 @@ class DynamicLoopManager:
             return None
         if not math.isfinite(eq) or eq < 0:
             return None
-        if pa is not None:
-            return self._update_pct_airbag(pa, eq, now_sec, journal_fn, log_fn)
+        if pa is not None and not _ladder_only:
+            top_before, _ = self.pct_effective_top(pa)
+            if self.pct_ladder_combined(pa):
+                # ladder decides which percentage set is active
+                self.update_equity_ladder(eq, now_sec=now_sec, journal_fn=journal_fn,
+                                          log_fn=log_fn, _ladder_only=True)
+            return self._update_pct_airbag(pa, eq, now_sec, journal_fn, log_fn, top_before)
+        if not self.equity_ladder_enabled():
+            return None
         cfg = self.load_cfg()
         el_cfg = cfg.get("equity_ladder") or {}
         rungs = el_cfg.get("rungs") or []
@@ -712,7 +765,7 @@ class DynamicLoopManager:
                         f"{old_r['name']}{old_r['stakes_u']} -> {new_r['name']}{new_r['stakes_u']} "
                         f"(equity={eq:.2f}U)"
                     )
-                if self.notifier is not None:
+                if self.notifier is not None and not _ladder_only:
                     arrow = "自动升档" if direction == "UP" else "自动降档保命"
                     self.notifier.notify_async(
                         subject=f"资金档位{arrow}：{old_r['name']} → {new_r['name']}（净值 {eq:.1f}U）",
@@ -739,9 +792,11 @@ class DynamicLoopManager:
         if pa is not None:
             with self._lock:
                 anchor = (self._state.get("pct_airbag") or {}).get("anchor_eq")
-            st = pct_airbag_stakes(anchor, pa["top_pct"], pa["tier_ratios"],
+            top_now, _lvl = self.pct_effective_top(pa)
+            st = pct_airbag_stakes(anchor, top_now, pa["tier_ratios"],
                                    pa["min_stake_u"], pa["max_stake_u"])
-            label = f"pct{pa['top_pct']:.2f}%@{float(anchor):.0f}U" if anchor is not None else f"pct{pa['top_pct']:.2f}%@cold"
+            label = (f"pct{top_now:.2f}%@{float(anchor):.0f}U" if anchor is not None else f"pct{top_now:.2f}%@cold") \
+                + (f"/L{_lvl}" if _lvl is not None else "")
             return {0: st[0], 1: st[1], 2: st[2]}, label, anchor
         if not self.equity_ladder_enabled():
             return fallback_stakes, None, None
