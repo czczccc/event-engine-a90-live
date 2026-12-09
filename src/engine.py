@@ -5759,8 +5759,8 @@ class Engine:
         ret60 = self._ret60(c["coin"], idx)
         if not self.dyn.should_block_surge_short(c["dir"], ret60):
             return False
-        self.counters["surge_short_skip"] += 1
-        self.counters["skips"] += 1
+        self.counters["surge_short_skip"] = self.counters.get("surge_short_skip", 0) + 1
+        self.counters["skips"] = self.counters.get("skips", 0) + 1
         self._journal_skip(c, "surge_short_block", extra={"ret60": round(ret60, 6)})
         log(f"{c['coin']} {c['play']}: SKIP surge_short_block ret60={ret60:+.2%}")
         return True
