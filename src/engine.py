@@ -1240,7 +1240,8 @@ class Engine:
                          "filtered_lowvol_dn": 0, "assembly_conflict": 0,
                          "assembly_dup": 0, "assembly_cap": 0,
                          "assembly_gate": 0, "product_cap": 0,
-                         "dvol_panic_veto": 0, "vol_gate_skip": 0}
+                         "dvol_panic_veto": 0, "vol_gate_skip": 0,
+                         "surge_short_skip": 0}
         # per-UTC-day accounting (persisted)
         self.day = {"date": None, "placed_dry": 0, "placed_live": 0,
                     "realized_dry": 0.0, "realized_live": 0.0}
@@ -5692,6 +5693,20 @@ class Engine:
                 del self._vol60_cache[k]
         return v
 
+    def _ret60(self, coin, idx):
+        """Return the 60-minute close-to-close return through closed bar idx."""
+        cs = self.coins.get(coin)
+        if cs is None:
+            return None
+        b_now = cs.bars.get(idx)
+        b_prev = cs.bars.get(idx - 60)
+        if b_now is None or b_prev is None:
+            return None
+        prev_close = float(b_prev[3])
+        if prev_close > 0:
+            return float(b_now[3]) / prev_close - 1.0
+        return None
+
     def _effective_vol60(self, coin, sig_bar):
         """Return own-coin vol60, or cross-coin max(BTC, ETH) vol60 when
         G1b cross_coin_vol_gate is enabled (validated across 2021-2026)."""
@@ -5740,9 +5755,19 @@ class Engine:
             return True, v, sig_bar, t
         return False, v, sig_bar, t
 
+    def _surge_short_drop(self, c, idx):
+        ret60 = self._ret60(c["coin"], idx)
+        if not self.dyn.should_block_surge_short(c["dir"], ret60):
+            return False
+        self.counters["surge_short_skip"] += 1
+        self.counters["skips"] += 1
+        self._journal_skip(c, "surge_short_block", extra={"ret60": round(ret60, 6)})
+        log(f"{c['coin']} {c['play']}: SKIP surge_short_block ret60={ret60:+.2%}")
+        return True
+
     def _dyn_record_shadows(self, expanded, m, entry_ts=None):
         """Record vol-eligible, conflict-free signals into the Medium-layer
-        shadow ledger (including soft-disabled plays so they can revive)."""
+        shadow ledger (including soft-disabled plays and surge-blocked shorts)."""
         dyn = getattr(self, "dyn", None)
         if dyn is None or not expanded or getattr(self, "_bootstrap_active", False):
             return
@@ -5865,6 +5890,8 @@ class Engine:
                     self.counters["dyn_soft_disabled"] = \
                         self.counters.get("dyn_soft_disabled", 0) + 1
                     self._journal_skip(c, "dynamic_soft_disabled")
+                    continue
+                if self._surge_short_drop(c, m - 1):
                     continue
                 kept.append(c)
             expanded = kept
@@ -6017,7 +6044,7 @@ class Engine:
             expanded = kept
         # a90 vol gate (2026-12-04, vol_dd_20261204): skip candidates
         # whose own-coin trailing-60m log-return std (signal-bar
-        # anchor, see _vol_gate_drop) exceeds the pooled p90 T.
+        # anchor, see _vol_gate_drop) exceeds the active stop threshold.
         # Same research zfilter position as the DVOL veto above:
         # after expansion, before governance/assembly, so a blocked
         # candidate cannot conflict-skip, dup-skip, cap-count or
@@ -6078,6 +6105,8 @@ class Engine:
                     self.counters["dyn_soft_disabled"] = \
                         self.counters.get("dyn_soft_disabled", 0) + 1
                     self._journal_skip(c, "dynamic_soft_disabled")
+                    continue
+                if self._surge_short_drop(c, m - 1):
                     continue
                 kept.append(c)
             expanded = kept

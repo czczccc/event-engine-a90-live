@@ -6,8 +6,9 @@ Architecture (strictly stdlib-only, crash/restart safe, zero lookahead):
   1. Fast Layer (per-minute / per-order):
      - Volatility adaptive throttle:
          * vol60 <= vol_half_T (rolling p75 of UNFILTERED vol60) -> normal stake (10/20/50U)
-         * vol_half_T < vol60 <= vol_stop_T (rolling p90)        -> half stake (5/10/25U, floor 5U)
+         * vol_half_T < vol60 <= vol_stop_T (rolling p85 by default) -> half stake (5/10/25U, floor 5U)
          * vol60 > vol_stop_T                                    -> skip (a90 vol gate)
+     - Blocks shorts after a 60-minute return of at least +1.5% by default.
      - Emergency daily loss breaker (default 15% of bankroll_ref_u): halts live orders for
        the remainder of the UTC day on catastrophic black-swan drawdown; auto-resets next day.
   2. Medium Layer (per-trade shadow ledger & daily Chinese report):
@@ -18,7 +19,7 @@ Architecture (strictly stdlib-only, crash/restart safe, zero lookahead):
        history and disabled strategies can automatically revive.
      - Generates a concise Chinese daily report in logs/daily-report-YYYY-MM-DD.md on UTC rollover.
   3. Slow Layer (periodic rebalance, default every 14 days over past 60 days):
-     - Recomputes vol_half_T (p75) & vol_stop_T (p90) from UNFILTERED vol_history.
+     - Recomputes vol_half_T (p75) & vol_stop_T (p85 by default) from UNFILTERED vol_history.
      - Computes per-play real EV% from settled shadow_ledger:
          * ev_pct < soft_disable_ev_pct (-3.0%) -> soft-disable (still shadow-tracked!)
          * already soft-disabled and ev_pct >= revive_ev_pct (+0.5%) -> auto-revive!
@@ -67,7 +68,9 @@ DEFAULT_CFG = {
     "auto_apply": True,
     "cross_coin_vol_gate": True,
     "vol_half_q": 0.75,
-    "vol_stop_q": 0.90,
+    "vol_stop_q": 0.85,
+    "surge_short_block_enabled": True,
+    "surge_short_block_ret60": 0.015,
     "emergency_daily_stop_pct": 0.15,
     "bankroll_ref_u": 5000.0,
     "lookback_days": 60,
@@ -469,6 +472,16 @@ class DynamicLoopManager:
         if not math.isfinite(v):
             return False
         return v > self.effective_vol_half_T()
+
+    def should_block_surge_short(self, direction, ret60) -> bool:
+        if int(direction) >= 0 or ret60 is None or not self.is_enabled():
+            return False
+        cfg = self.load_cfg()
+        if not cfg.get("surge_short_block_enabled", True):
+            return False
+        ret = float(ret60)
+        threshold = float(cfg.get("surge_short_block_ret60", 0.015))
+        return math.isfinite(ret) and 0 < threshold <= ret
 
     def is_soft_disabled(self, play):
         cfg = self.load_cfg()
@@ -1067,7 +1080,7 @@ class DynamicLoopManager:
         soft_cut = float(cfg.get("soft_disable_ev_pct", -3.0))
         revive_cut = float(cfg.get("revive_ev_pct", 0.5))
         vh_q = float(cfg.get("vol_half_q", 0.75))
-        vs_q = float(cfg.get("vol_stop_q", 0.90))
+        vs_q = float(cfg.get("vol_stop_q", DEFAULT_CFG["vol_stop_q"]))
 
         with self._lock:
             vols = [v for (t, v) in self._vol_hist if t >= cut]
@@ -1262,7 +1275,7 @@ class DynamicLoopManager:
                 "",
                 f"- **波动率样本数（未过滤）**：{rep['vol_samples']} 分钟",
                 f"- **最新波动率半仓阈值 (p75)**：`{rep['vol_half_T']:.6f}`",
-                f"- **最新波动率停单阈值 (p90)**：`{rep['vol_stop_T']:.6f}`",
+                f"- **最新波动率停单阈值**：`{rep['vol_stop_T']:.6f}`",
                 f"- **本次评估策略数**：{rep['scored_cells']} 个",
                 f"- **当前软禁用总数**：{rep['soft_disabled_count']} 个（`{', '.join(rep['soft_disabled']) or '无'}`）",
                 "",
