@@ -150,6 +150,42 @@ const LOCATE_QR_JS = `(() => {
   return { state: "not_found", box: null, url: location.href };
 })()`;
 
+const DETECT_STAY_SIGNED_IN_JS = `(() => {
+  const url = String(location.href || "");
+  const txt = (document.body?.innerText || "").slice(0, 1200);
+  const isStayPage =
+    url.includes("stay-signed-in") ||
+    /保持登录状态|stay signed in/i.test(txt);
+  if (!isStayPage) return { active: false, url };
+  const isVis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 10 && r.height > 10 && st.display !== "none" && st.visibility !== "hidden" && Number(st.opacity) > 0;
+  };
+  let dontShowBox = null;
+  const chkCandidates = Array.from(document.querySelectorAll("input[type='checkbox'], [role='checkbox'], label"));
+  for (const el of chkCandidates) {
+    const labelTxt = (el.innerText || el.parentElement?.innerText || "").trim();
+    if (/不再.*显示|don.?t show/i.test(labelTxt)) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 4 && r.height > 4) {
+        const checked = Boolean(el.checked || el.getAttribute("aria-checked") === "true");
+        dontShowBox = { x: r.x + Math.min(12, r.width / 2), y: r.y + r.height / 2, checked };
+        break;
+      }
+    }
+  }
+  const btns = Array.from(document.querySelectorAll("button")).filter(isVis);
+  const yesBtn = btns.find((b) => /^(是|yes|继续|确认|保持登录)$/i.test((b.innerText || "").trim()));
+  let yesBox = null;
+  if (yesBtn) {
+    const r = yesBtn.getBoundingClientRect();
+    yesBox = { x: r.x + r.width / 2, y: r.y + r.height / 2, text: (yesBtn.innerText || "").trim() };
+  }
+  return { active: true, url, dontShowBox, yesBox };
+})()`;
+
 const DETECT_CHALLENGE_JS = `(() => {
   const txt = (document.body?.innerText || "").slice(0, 4000);
   // Check for security verification modal/iframe covering the center of the 1280x860 viewport
@@ -318,6 +354,7 @@ export async function runQrLogin({
 
     const deadline = Date.now() + timeoutSec * 1000;
     let challengeHandled = false;
+    let lastStayClickTs = 0;
 
     while (Date.now() < deadline) {
       await sleep(2000);
@@ -325,6 +362,24 @@ export async function runQrLogin({
       const creds = await extractCredentials(cdp, observedLiveCsrf);
       const curUrl = await cdp.evaluate("location.href");
       const onLoginPage = String(curUrl || "").includes("accounts.binance.com");
+
+      // Handle Binance's post-scan "Stay signed in (5 days)?" confirmation screen
+      if (onLoginPage && Date.now() - lastStayClickTs >= 6000) {
+        const stay = await cdp.evaluate(DETECT_STAY_SIGNED_IN_JS);
+        if (stay && stay.active && stay.yesBox) {
+          lastStayClickTs = Date.now();
+          if (stay.dontShowBox && !stay.dontShowBox.checked) {
+            await cdp.realClick(stay.dontShowBox.x, stay.dontShowBox.y);
+            await sleep(400);
+          }
+          console.log(
+            `[qr_login] Stay-signed-in prompt detected (${stay.url}) -> clicking "${stay.yesBox.text}" (5-day persistent session)...`
+          );
+          await cdp.realClick(stay.yesBox.x, stay.yesBox.y);
+          await sleep(3000);
+          continue;
+        }
+      }
 
       if (creds.p20t && !onLoginPage) {
         console.log(`[qr_login] Login detected! URL=${curUrl}. Verifying credentials on dashboard...`);

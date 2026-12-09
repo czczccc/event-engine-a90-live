@@ -8,17 +8,30 @@ export const DEFAULT_CDP_HOST = process.env.CDP_HOST || "127.0.0.1";
 export const DEFAULT_CDP_PORT = Number(process.env.CDP_PORT || 9222);
 
 function assertLocalHost(host) {
-  if (host !== "127.0.0.1" && host !== "localhost") {
+  if (host !== "127.0.0.1" && host !== "localhost" && host !== "[::1]") {
     throw new Error(`Refusing non-local CDP host: ${host} (must be 127.0.0.1)`);
   }
 }
 
-export async function cdpGetJson(path, host = DEFAULT_CDP_HOST, port = DEFAULT_CDP_PORT) {
+async function fetchLocalCdp(path, host, port, opts = {}) {
   assertLocalHost(host);
-  const url = `http://${host}:${port}${path}`;
-  const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  const candidates = host === "127.0.0.1" ? ["127.0.0.1", "[::1]"] : [host];
+  let lastErr = null;
+  for (const h of candidates) {
+    const url = `http://${h}:${port}${path}`;
+    try {
+      return await fetch(url, { signal: AbortSignal.timeout(5000), ...opts });
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr;
+}
+
+export async function cdpGetJson(path, host = DEFAULT_CDP_HOST, port = DEFAULT_CDP_PORT) {
+  const res = await fetchLocalCdp(path, host, port);
   if (!res.ok) {
-    throw new Error(`CDP HTTP ${res.status} on ${url}`);
+    throw new Error(`CDP HTTP ${res.status} on http://${host}:${port}${path}`);
   }
   return res.json();
 }
@@ -38,10 +51,8 @@ export async function getOrCreatePageTarget(
     const matched = pages.find((p) => (p.url || "").includes(preferredUrlMatch));
     return matched || pages[0];
   }
-  assertLocalHost(host);
-  const res = await fetch(`http://${host}:${port}/json/new?about:blank`, {
+  const res = await fetchLocalCdp("/json/new?about:blank", host, port, {
     method: "PUT",
-    signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) {
     throw new Error(`Failed to create new CDP page target: HTTP ${res.status}`);

@@ -48,6 +48,21 @@ def _fmt_cst(ts):
     return datetime.fromtimestamp(float(ts), CST).strftime("%m-%d %H:%M:%S")
 
 
+def _fmt_iso_cst(iso_str, fmt="%m-%d %H:%M:%S"):
+    if not iso_str:
+        return "-"
+    try:
+        s = str(iso_str).strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(CST).strftime(fmt)
+    except Exception:
+        return str(iso_str)[:19]
+
+
 def _load_recent_journal(max_files=7):
     files = sorted(glob.glob(os.path.join(LOGS_DIR, "journal-*.jsonl")))[-max_files:]
     settles = []
@@ -181,11 +196,11 @@ def build_snapshot():
         pct = None
 
     # Equity curve points from settled trades
-    curve = [{"t": wallet.get("started_at", "")[:16], "eq": init_u}]
+    curve = [{"t": _fmt_iso_cst(wallet.get("started_at"), "%m-%d %H:%M"), "eq": init_u}]
     for s in settles[-200:]:
         if s.get("paper_eq_u") is not None:
             curve.append({
-                "t": (s.get("ts_utc") or "")[:16],
+                "t": _fmt_iso_cst(s.get("ts_utc"), "%m-%d %H:%M"),
                 "eq": float(s["paper_eq_u"]),
             })
     if len(curve) == 1 or curve[-1]["eq"] != equity_u:
@@ -195,7 +210,7 @@ def build_snapshot():
     recent_trades = []
     for s in reversed(settles[-50:]):
         recent_trades.append({
-            "time_cst": _fmt_cst(s.get("ts")) if s.get("ts") else (s.get("ts_utc") or "")[:19],
+            "time_cst": _fmt_cst(s.get("ts")) if s.get("ts") else _fmt_iso_cst(s.get("ts_utc")),
             "coin": s.get("coin"),
             "play": s.get("play"),
             "H": s.get("H"),
